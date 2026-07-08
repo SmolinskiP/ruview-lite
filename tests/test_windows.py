@@ -5,8 +5,12 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from windows import (TIME_STEPS, Z_CLIP, build_node_image, build_node_scalars,  # noqa: E402
-                     geometry_hash, load_baseline_arrays, presence_label)
+from windows import (TIME_STEPS, Z_CLIP, Window, build_node_image,  # noqa: E402
+                     build_node_scalars, geometry_hash, load_baseline_arrays,
+                     load_capture_windows, presence_label)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixtures import make_capture  # noqa: E402
 
 
 def test_presence_label():
@@ -83,6 +87,31 @@ def test_build_node_scalars():
     assert s2[0] == 1.0 and s2[1] == 0.0 and s2[2] == 0.0 and s2[3] == 0.0
 
 
+def test_load_capture_windows(tmpdir=Path(__file__).parent):
+    p_empty = tmpdir / "_fx_empty.jsonl"
+    p_anchor = tmpdir / "_fx_anchor.jsonl"
+    p_debug = tmpdir / "_fx_debug.jsonl"
+    make_capture(p_empty, "empty", None, [1, 2, 3], seed=1)
+    make_capture(p_anchor, "anchor", {"x": 2.0, "y": 1.0}, [1, 2, 3], seed=2, amp_shift=3.0)
+    make_capture(p_debug, "debug", None, [1], seed=3)
+    wins, report = load_capture_windows([p_empty, p_anchor, p_debug], baselines={})
+    assert any(w.presence == 0 for w in wins) and any(w.presence == 1 for w in wins)
+    assert all(isinstance(w, Window) for w in wins)
+    # debug session excluded from training
+    assert not any("debug" in w.session_id for w in wins)
+    assert any("debug" in sid for sid in report["sessions_skipped"])
+    w = next(w for w in wins if w.presence == 1)
+    assert w.xy == (2.0, 1.0)
+    img, sca = w.nodes[1]
+    assert img.shape == (2, 64, 64) and sca.shape == (4,)
+    # geometry filter: a different current hash skips everything
+    wins2, report2 = load_capture_windows([p_empty], baselines={},
+                                          current_geo_hash="deadbeef0000")
+    assert wins2 == [] and len(report2["sessions_skipped"]) == 1
+    for p in (p_empty, p_anchor, p_debug):
+        p.unlink()
+
+
 if __name__ == "__main__":
     test_presence_label()
     print("test_presence_label: OK")
@@ -94,3 +123,5 @@ if __name__ == "__main__":
     print("test_build_node_image: OK")
     test_build_node_scalars()
     print("test_build_node_scalars: OK")
+    test_load_capture_windows()
+    print("test_load_capture_windows: OK")

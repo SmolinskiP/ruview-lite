@@ -119,3 +119,103 @@ def load_baseline_arrays(path: str | Path
         out[(node, n_sc)] = (np.asarray(d["mean"], dtype=np.float32),
                              np.asarray(d["std"], dtype=np.float32))
     return out
+
+
+@dataclass
+class Window:
+    """One 4 s training/inference sample."""
+    session_id: str
+    label: str
+    presence: int
+    xy: tuple[float, float] | None
+    nodes: dict[int, tuple[np.ndarray, np.ndarray]]  # id -> (image, scalars)
+
+
+def _window_nodes(frames: dict[tuple[int, int], list],
+                  baselines: dict) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    """Per-node tensors from {(node, n_sc): [(t, amp, rssi), ...]}.
+
+    If a node emits several subcarrier counts in one window, the stream with
+    the most frames wins (in practice nodes emit one).
+    """
+    per_node: dict[int, tuple[int, list, tuple | None]] = {}
+    for (node, n_sc), items in frames.items():
+        if len(items) < MIN_FRAMES:
+            continue
+        prev = per_node.get(node)
+        if prev is None or len(items) > prev[0]:
+            per_node[node] = (len(items), items, baselines.get((node, n_sc)))
+    out = {}
+    for node, (_, items, base) in per_node.items():
+        items = sorted(items, key=lambda x: x[0])
+        t = np.asarray([x[0] for x in items], dtype=np.float64)
+        amp = np.stack([x[1] for x in items])
+        rssis = [x[2] for x in items]
+        out[node] = (build_node_image(t, amp, base),
+                     build_node_scalars(len(items), rssis, base is not None))
+    return out
+
+
+def load_capture_windows(paths, baselines: dict, current_geo_hash: str | None = None,
+                         win_s: float = WIN_S, stride_s: float = STRIDE_S
+                         ) -> tuple[list[Window], dict]:
+    """Cut labeled capture sessions into overlapping training windows.
+
+    Overlap between windows is fine because evaluation always splits by
+    session, never by window. Sessions with untrainable labels (debug etc.)
+    or a geometry snapshot that mismatches current_geo_hash are skipped.
+    """
+    windows: list[Window] = []
+    report = {"sessions_used": [], "sessions_skipped": {}, "geo_hashes": {}}
+    for path in paths:
+        session_id, label, anchor, room = Path(path).stem, "unknown", None, None
+        frames: dict[tuple[int, int], list] = {}
+        with open(path) as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                if r.get("type") == "capture_start":
+                    session_id = str(r.get("session_id") or session_id)
+                    label = str(r.get("label") or label)
+                    anchor = r.get("anchor")
+                    room = r.get("room")
+                elif r.get("type") == "raw_csi":
+                    iq = decode_iq(bytes.fromhex(r["iq_hex"]))
+                    amp = np.abs(iq).astype(np.float32)
+                    key = (int(r["node_id"]), len(amp))
+                    frames.setdefault(key, []).append(
+                        (float(r["timestamp"]), amp, r.get("rssi")))
+        pres = presence_label(label)
+        if pres is None:
+            report["sessions_skipped"][session_id] = f"untrainable label {label!r}"
+            continue
+        geo = geometry_hash(room) if room else None
+        report["geo_hashes"][session_id] = geo
+        if current_geo_hash is not None and geo != current_geo_hash:
+            report["sessions_skipped"][session_id] = (
+                f"geometry {geo} != current {current_geo_hash}")
+            continue
+        all_t = [t for items in frames.values() for (t, _, _) in items]
+        if not all_t:
+            report["sessions_skipped"][session_id] = "no frames"
+            continue
+        t0, t1 = min(all_t), max(all_t)
+        xy = None
+        if isinstance(anchor, dict) and "x" in anchor and "y" in anchor:
+            xy = (float(anchor["x"]), float(anchor["y"]))
+        n_before = len(windows)
+        start = t0
+        while start + win_s <= t1 + 1e-9:
+            in_win = {k: [it for it in items if start <= it[0] < start + win_s]
+                      for k, items in frames.items()}
+            nodes = _window_nodes(in_win, baselines)
+            if nodes:
+                windows.append(Window(session_id=session_id, label=label,
+                                      presence=pres, xy=xy, nodes=nodes))
+            start += stride_s
+        if len(windows) > n_before:
+            report["sessions_used"].append(session_id)
+        else:
+            report["sessions_skipped"][session_id] = "no window had enough frames"
+    return windows, report
