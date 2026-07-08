@@ -95,7 +95,9 @@ retrain.
 
 ## Dataset validity — geometry and baseline versioning
 
-- `geometry_hash` = hash of rounded node + AP coordinates, computed from the
+- `geometry_hash` = hash of node + AP coordinates rounded to 0.1 m (below
+  the sensing resolution; jitter from map dragging must not fork the
+  dataset), computed from the
   `room` snapshot that `capture_start` already writes into every session.
   Training uses only sessions whose hash matches the current room. Moving a
   node/AP marker in the UI warns: "this invalidates N training sessions".
