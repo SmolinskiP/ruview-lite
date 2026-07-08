@@ -85,6 +85,39 @@ def test_train_ensemble_smoke():
     assert all(isinstance(m, CsiNet) for m in members)
 
 
+from model import (compute_embeddings, load_checkpoint, ood_threshold,  # noqa: E402
+                   predict_window, save_checkpoint)
+
+
+def test_checkpoint_roundtrip(tmp=Path(__file__).parent / "_ckpt_tmp.pt"):
+    torch.manual_seed(0)
+    node_ids = [1, 2]
+    node_index = {1: 0, 2: 1}
+    wins = ([_win(f"e{i}", 0, None, [1, 2], seed=i) for i in range(4)] +
+            [_win(f"a{i}", 1, (2.0, 1.0), [1, 2], seed=50 + i) for i in range(4)])
+    xy_norm = XyNorm.fit([(2.0, 1.0)], room={"ap": {"x": 0, "y": 0}, "nodes": []})
+    members = train_ensemble(wins, node_ids, xy_norm, n_members=2, epochs=2,
+                             batch_size=4, quiet=True)
+    emb = compute_embeddings(members, wins, node_index)
+    assert emb.shape == (8, 96)
+    p95 = ood_threshold(emb)
+    assert p95 > 0
+    report = {"beats_baselines": False, "note": "synthetic smoke"}
+    save_checkpoint(tmp, members, node_ids, xy_norm, "abc123def456", report, emb, p95)
+    ck = load_checkpoint(tmp)
+    assert ck["geometry_hash"] == "abc123def456" and ck["eval"] == report
+    pred1 = predict_window(members, wins[0], node_index, xy_norm, emb, p95)
+    pred2 = predict_window(ck["members"], wins[0], ck["node_index"], ck["xy_norm"],
+                           ck["train_embeddings"], ck["ood_p95"])
+    assert abs(pred1["presence_prob"] - pred2["presence_prob"]) < 1e-5
+    assert abs(pred1["xy_m"][0] - pred2["xy_m"][0]) < 1e-4
+    assert pred1["sigma_m"] > 0 and pred1["n_nodes_used"] == 2
+    # window with only unknown nodes -> None
+    assert predict_window(members, _win("x", 1, None, [99], seed=9),
+                          node_index, xy_norm, emb, p95) is None
+    tmp.unlink()
+
+
 if __name__ == "__main__":
     torch.manual_seed(0)
     test_forward_shapes()
@@ -97,3 +130,5 @@ if __name__ == "__main__":
     print("test_augment_never_drops_last_node: OK")
     test_train_ensemble_smoke()
     print("test_train_ensemble_smoke: OK")
+    test_checkpoint_roundtrip()
+    print("test_checkpoint_roundtrip: OK")

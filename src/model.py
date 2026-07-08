@@ -226,3 +226,85 @@ def train_ensemble(windows: list[Window], node_ids: list[int], xy_norm: XyNorm,
         net.eval()
         members.append(net)
     return members
+
+
+def compute_embeddings(members, windows, node_index) -> torch.Tensor:
+    """Member-mean room embedding per window (OOD reference set)."""
+    out = []
+    with torch.no_grad():
+        for i in range(0, len(windows), 64):
+            b = collate(windows[i:i + 64], node_index)
+            embs = [m(b["images"], b["scalars"], b["node_idx"], b["mask"])[2]
+                    for m in members]
+            out.append(torch.stack(embs).mean(0))
+    return torch.cat(out) if out else torch.zeros(0, TOKEN_DIM)
+
+
+def ood_threshold(emb: torch.Tensor) -> float:
+    """P95 of leave-self-out nearest-neighbor distances among train embeddings."""
+    if len(emb) < 3:
+        return float("inf")
+    d = torch.cdist(emb, emb)
+    d.fill_diagonal_(float("inf"))
+    return float(torch.quantile(d.min(dim=1).values, 0.95))
+
+
+def predict_window(members, window: Window, node_index, xy_norm,
+                   train_embeddings=None, ood_p95=None) -> dict | None:
+    known = [n for n in window.nodes if n in node_index]
+    if not known:
+        return None
+    b = collate([window], node_index)
+    probs, mus, sigmas, embs = [], [], [], []
+    with torch.no_grad():
+        for m in members:
+            pres, pos, emb = m(b["images"], b["scalars"], b["node_idx"], b["mask"])
+            probs.append(float(pres.softmax(-1)[0, 1]))
+            mus.append([float(pos[0, 0]), float(pos[0, 1])])
+            sigmas.append(float(pos[0, 2].clamp(-4.0, 3.0)))
+            embs.append(emb[0])
+    mu = np.mean(mus, axis=0)
+    spread_n = float(np.mean(np.linalg.norm(np.asarray(mus) - mu, axis=1)))
+    sigma_net_m = float(np.mean([xy_norm.sigma_to_m(s) for s in sigmas]))
+    sigma_m = float(np.hypot(sigma_net_m, spread_n * xy_norm.scale))
+    ood_dist = None
+    if train_embeddings is not None and len(train_embeddings):
+        e = torch.stack(embs).mean(0)
+        ood_dist = float(torch.cdist(e[None], train_embeddings).min())
+    return {"presence_prob": float(np.mean(probs)),
+            "xy_m": xy_norm.to_m((float(mu[0]), float(mu[1]))),
+            "sigma_m": sigma_m,
+            "ood_dist": ood_dist, "ood_p95": ood_p95,
+            "n_nodes_used": len(known)}
+
+
+def save_checkpoint(path, members, node_ids, xy_norm, geometry_hash, eval_report,
+                    train_embeddings, ood_p95, meta=None) -> None:
+    torch.save({
+        "kind": "csi_position_ensemble_v1",
+        "members": [m.state_dict() for m in members],
+        "node_ids": sorted(int(n) for n in node_ids),
+        "xy_norm": xy_norm.to_dict(),
+        "geometry_hash": geometry_hash,
+        "eval": eval_report,
+        "train_embeddings": train_embeddings,
+        "ood_p95": float(ood_p95),
+        "meta": meta or {},
+    }, path)
+
+
+def load_checkpoint(path) -> dict:
+    doc = torch.load(path, map_location="cpu", weights_only=False)
+    node_ids = doc["node_ids"]
+    members = []
+    for sd in doc["members"]:
+        net = CsiNet(node_ids)
+        net.load_state_dict(sd)
+        net.eval()
+        members.append(net)
+    return {"members": members, "node_ids": node_ids,
+            "node_index": {n: i for i, n in enumerate(sorted(node_ids))},
+            "xy_norm": XyNorm.from_dict(doc["xy_norm"]),
+            "geometry_hash": doc["geometry_hash"], "eval": doc["eval"],
+            "train_embeddings": doc["train_embeddings"],
+            "ood_p95": doc["ood_p95"], "meta": doc.get("meta", {})}
