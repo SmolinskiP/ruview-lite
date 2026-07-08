@@ -259,7 +259,7 @@ class PositionModelRunner:
         now = time.monotonic()
         streams = {}
         for key, st in pipeline.streams.items():
-            items = [(t, amp, st.last_rssi) for (t, amp) in st.frames if t >= now - win_s]
+            items = st.window_items(now, win_s)
             if items:
                 streams[key] = items
         feats = stream_feature_dict(streams, bins=bins, min_frames=min_frames)

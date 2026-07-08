@@ -52,7 +52,7 @@ def parse_udp_frame(datagram: bytes) -> tuple[int, int, np.ndarray, dict] | None
     """Wire frame -> (node_id, rssi_dbm, complex I/Q, extra) or None if invalid.
 
     Handles both the parent ADR-018 v1 frame (magic 0xC5110001, 20-byte
-    header, extra={}) and the ruview-lite v2 frame (magic 0xC5110004,
+    header, extra={}) and the ruview-lite v2 frame (magic 0xC5110008,
     28-byte header; extra carries tx_mac and channel). v2 layout is defined
     in docs/DATA-FORMAT.md and must stay in sync with the firmware patch.
     """

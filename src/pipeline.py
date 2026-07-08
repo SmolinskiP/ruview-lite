@@ -38,27 +38,31 @@ MIN_CALIB_FRAMES = 30    # absolute minimum frames to fit a weak baseline
 class StreamState:
     node_id: int
     n_sc: int
-    frames: deque = field(default_factory=deque)  # (t_mono, amp[np n_sc])
+    frames: deque = field(default_factory=deque)  # (t_mono, amp[np n_sc], rssi)
     total: int = 0
     last_rssi: int | None = None
     tx_mac: str | None = None
     channel: int | None = None
 
-    def push(self, t_mono: float, amp: np.ndarray) -> None:
-        self.frames.append((t_mono, amp))
+    def push(self, t_mono: float, amp: np.ndarray, rssi: int | None = None) -> None:
+        self.frames.append((t_mono, amp, rssi))
         self.total += 1
         cutoff = t_mono - RING_S
         while self.frames and self.frames[0][0] < cutoff:
             self.frames.popleft()
 
     def window(self, now: float, win_s: float = WINDOW_S) -> np.ndarray | None:
-        rows = [a for (t, a) in self.frames if t >= now - win_s]
+        rows = [a for (t, a, _) in self.frames if t >= now - win_s]
         if len(rows) < MIN_WIN_FRAMES:
             return None
         return np.stack(rows)
 
+    def window_items(self, now: float, win_s: float = WINDOW_S
+                     ) -> list[tuple[float, np.ndarray, int | None]]:
+        return [(t, a, r) for (t, a, r) in self.frames if t >= now - win_s]
+
     def rate_hz(self, now: float) -> float:
-        rows = sum(1 for (t, _) in self.frames if t >= now - RING_S)
+        rows = sum(1 for (t, _, _) in self.frames if t >= now - RING_S)
         return rows / RING_S
 
 
@@ -122,7 +126,7 @@ class Pipeline:
         st = self.streams.get(key)
         if st is None:
             st = self.streams[key] = StreamState(node_id=node_id, n_sc=len(amp))
-        st.push(now, amp)
+        st.push(now, amp, rssi)
         st.last_rssi = rssi
         st.tx_mac = tx_mac
         st.channel = channel
