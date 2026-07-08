@@ -5,7 +5,8 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from windows import geometry_hash, load_baseline_arrays, presence_label  # noqa: E402
+from windows import (TIME_STEPS, Z_CLIP, build_node_image, build_node_scalars,  # noqa: E402
+                     geometry_hash, load_baseline_arrays, presence_label)
 
 
 def test_presence_label():
@@ -52,6 +53,36 @@ def test_load_baseline_arrays(tmp=Path(__file__).parent / "_baseline_tmp.json"):
     tmp.unlink()
 
 
+def test_build_node_image():
+    rng = np.random.default_rng(0)
+    t = np.sort(rng.uniform(0, 4, 30))
+    amp = rng.uniform(10, 40, (30, 64)).astype(np.float32)
+    base = (np.full(64, 1.0, np.float32), np.full(64, 0.05, np.float32))
+    img = build_node_image(t, amp, base)
+    assert img.shape == (2, TIME_STEPS, 64) and img.dtype == np.float32
+    assert np.all(np.isfinite(img))
+    assert np.abs(img[1]).max() <= Z_CLIP + 1e-6
+    # channel 1 is gain-normalized: every time-row means ~1
+    assert np.allclose(img[0].mean(axis=1), 1.0, atol=0.05)
+    # no baseline -> z channel all zeros
+    img2 = build_node_image(t, amp, None)
+    assert np.all(img2[1] == 0.0)
+    # HT40: 128 SC pair-averaged down to 64
+    amp128 = rng.uniform(10, 40, (30, 128)).astype(np.float32)
+    base128 = (np.full(128, 1.0, np.float32), np.full(128, 0.05, np.float32))
+    img3 = build_node_image(t, amp128, base128)
+    assert img3.shape == (2, TIME_STEPS, 64)
+
+
+def test_build_node_scalars():
+    s = build_node_scalars(40, [-60, -62, -58], True)
+    assert s.shape == (4,) and s.dtype == np.float32
+    assert s[0] == 0.5          # 40 frames / (20 Hz * 4 s)
+    assert s[3] == 1.0
+    s2 = build_node_scalars(200, [], False)
+    assert s2[0] == 1.0 and s2[1] == 0.0 and s2[2] == 0.0 and s2[3] == 0.0
+
+
 if __name__ == "__main__":
     test_presence_label()
     print("test_presence_label: OK")
@@ -59,3 +90,7 @@ if __name__ == "__main__":
     print("test_geometry_hash: OK")
     test_load_baseline_arrays()
     print("test_load_baseline_arrays: OK")
+    test_build_node_image()
+    print("test_build_node_image: OK")
+    test_build_node_scalars()
+    print("test_build_node_scalars: OK")

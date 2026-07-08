@@ -58,6 +58,54 @@ def geometry_hash(room: dict) -> str:
     return hashlib.sha1(json.dumps(pts).encode()).hexdigest()[:12]
 
 
+def _pair_average(x: np.ndarray) -> np.ndarray:
+    """Average adjacent pairs along the last axis (HT40 128 SC -> 64)."""
+    return x.reshape(*x.shape[:-1], x.shape[-1] // 2, 2).mean(axis=-1)
+
+
+def build_node_image(t: np.ndarray, amp: np.ndarray,
+                     base: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
+    """One node's window -> [2, TIME_STEPS, N_SC] float32.
+
+    ch0: gain-normalized amplitude resampled to a uniform TIME_STEPS grid
+    (per-subcarrier linear interpolation — robust to uneven arrival).
+    ch1: z-score of ch0 against the empty-room baseline, clipped to ±Z_CLIP;
+    zeros when no baseline is available.
+    """
+    amp = np.asarray(amp, dtype=np.float32)
+    if amp.shape[1] == 2 * N_SC:
+        amp = _pair_average(amp)
+        if base is not None:
+            base = (_pair_average(base[0]), _pair_average(base[1]))
+    norm = amp / (amp.mean(axis=1, keepdims=True) + 1e-6)
+    if len(t) > 1:
+        grid = np.linspace(t[0], t[-1], TIME_STEPS)
+        res = np.empty((TIME_STEPS, norm.shape[1]), dtype=np.float32)
+        for s in range(norm.shape[1]):
+            res[:, s] = np.interp(grid, t, norm[:, s])
+    else:
+        res = np.repeat(norm[:1], TIME_STEPS, axis=0).astype(np.float32)
+    if base is not None:
+        mean, std = base
+        std = np.where(std > 1e-6, std, np.nan)
+        z = np.nan_to_num((res - mean) / std, nan=0.0, posinf=0.0, neginf=0.0)
+        z = np.clip(z, -Z_CLIP, Z_CLIP).astype(np.float32)
+    else:
+        z = np.zeros_like(res)
+    return np.stack([res, z])
+
+
+def build_node_scalars(n_frames: int, rssis: list, has_baseline: bool,
+                       win_s: float = WIN_S) -> np.ndarray:
+    """[coverage, rssi_mean_norm, rssi_std_scaled, baseline_flag] float32."""
+    coverage = min(1.0, n_frames / (EXPECTED_HZ * win_s))
+    r = [float(x) for x in rssis if x is not None]
+    rssi_mean = (float(np.mean(r)) + 60.0) / 30.0 if r else 0.0
+    rssi_std = float(np.std(r)) / 10.0 if r else 0.0
+    return np.asarray([coverage, rssi_mean, rssi_std,
+                       1.0 if has_baseline else 0.0], dtype=np.float32)
+
+
 def load_baseline_arrays(path: str | Path
                          ) -> dict[tuple[int, int], tuple[np.ndarray, np.ndarray]]:
     """(node_id, n_sc) -> (mean, std) from a state/baseline.json document."""
