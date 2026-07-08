@@ -723,11 +723,15 @@ cv.addEventListener("pointerup", () => {
 });
 
 async function saveRoom() {
-  await fetch("/api/room", {
+  const res = await (await fetch("/api/room", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(room),
-  });
+  })).json();
+  if (res.invalidated_sessions > 0)
+    hint.textContent = `⚠ Geometry change invalidates ${res.invalidated_sessions} ` +
+      `recorded training session(s) — they are excluded from training until ` +
+      `re-recorded under this layout.`;
 }
 async function loadRoom() {
   room = await (await fetch("/api/room")).json();

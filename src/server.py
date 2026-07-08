@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import re
 import sys
@@ -40,6 +41,7 @@ from fingerprint import (  # noqa: E402
 )
 from pipeline import Pipeline  # noqa: E402
 from replay import replay_forever  # noqa: E402
+from windows import geometry_hash  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 UI_DIR = ROOT / "ui"
@@ -109,9 +111,11 @@ class CaptureRecorder:
     e.g. "empty", "walking", or "anchor" with an optional map coordinate.
     """
 
-    def __init__(self, capture_dir: Path, room_path: Path):
+    def __init__(self, capture_dir: Path, room_path: Path,
+                 baseline_path: Path | None = None):
         self.capture_dir = Path(capture_dir)
         self.room_path = Path(room_path)
+        self.baseline_path = Path(baseline_path) if baseline_path else None
         self.capture_dir.mkdir(parents=True, exist_ok=True)
         self.session: dict | None = None
         self.file = None
@@ -141,6 +145,9 @@ class CaptureRecorder:
         session_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
         path = self.capture_dir / f"{session_id}-{safe_label}.jsonl"
         room = json.loads(self.room_path.read_text()) if self.room_path.exists() else DEFAULT_ROOM
+        baseline_hash = None
+        if self.baseline_path is not None and self.baseline_path.exists():
+            baseline_hash = hashlib.sha1(self.baseline_path.read_bytes()).hexdigest()[:12]
         self.file = path.open("w", buffering=1)
         self.frames = 0
         self.session = {
@@ -159,6 +166,8 @@ class CaptureRecorder:
             "note": note,
             "anchor": anchor,
             "room": room,
+            "geometry_hash": geometry_hash(room) if room else None,
+            "baseline_hash": baseline_hash,
         })
         return self.status()
 
@@ -359,8 +368,22 @@ async def make_app(pipeline: Pipeline, recorder: CaptureRecorder,
 
     async def put_room(req):
         doc = await json_body(req)
+        new_hash = geometry_hash(doc)
+        invalidated = 0
+        for cap in sorted(CAPTURE_DIR.glob("*.jsonl")):
+            try:
+                first = json.loads(cap.read_text().split("\n", 1)[0])
+            except Exception:
+                continue
+            if first.get("type") != "capture_start":
+                continue
+            old = first.get("geometry_hash")
+            if old is None and isinstance(first.get("room"), dict):
+                old = geometry_hash(first["room"])
+            if old is not None and old != new_hash:
+                invalidated += 1
         room_path.write_text(json.dumps(doc, indent=1))
-        return web.json_response({"ok": True})
+        return web.json_response({"ok": True, "invalidated_sessions": invalidated})
 
     async def post_calibrate(req):
         body = await json_body(req)
@@ -449,7 +472,7 @@ async def main() -> None:
     source = "replay" if args.replay else "live"
     pipeline = Pipeline(STATE_DIR, source=source)
     room_path = STATE_DIR / "room.json"
-    recorder = CaptureRecorder(CAPTURE_DIR, room_path)
+    recorder = CaptureRecorder(CAPTURE_DIR, room_path, STATE_DIR / "baseline.json")
     monitor = FrameMonitor()
     position_model = PositionModelRunner(MODEL_PATH)
     app = await make_app(pipeline, recorder, monitor, position_model)
