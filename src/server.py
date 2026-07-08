@@ -33,21 +33,17 @@ from aiohttp import WSMsgType, web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from csi import CSI_MAGIC_V2, HEADER_SIZE, HEADER_SIZE_V2, parse_udp_frame  # noqa: E402
-from fingerprint import (  # noqa: E402
-    KnnFingerprint,
-    label_is_presence,
-    stream_feature_dict,
-    vectorize_feature_dict,
-)
+from model import beats_baselines, load_checkpoint, predict_window  # noqa: E402
 from pipeline import Pipeline  # noqa: E402
 from replay import replay_forever  # noqa: E402
-from windows import geometry_hash  # noqa: E402
+from windows import (MIN_FRAMES, WIN_S, Window, build_node_image,  # noqa: E402
+                     build_node_scalars, geometry_hash)
 
 ROOT = Path(__file__).resolve().parents[1]
 UI_DIR = ROOT / "ui"
 STATE_DIR = ROOT / "state"
 CAPTURE_DIR = ROOT / "data" / "captures"
-MODEL_PATH = STATE_DIR / "fingerprint-model.json"
+MODEL_PATH = STATE_DIR / "position-net.pt"
 TICK_HZ = 5.0
 
 DEFAULT_ROOM = {"width_m": 7.0, "height_m": 2.0, "walls": [],
@@ -218,105 +214,125 @@ class CaptureRecorder:
         self.file.write(json.dumps(doc, separators=(",", ":")) + "\n")
 
 
-class PositionModelRunner:
-    """Hot-load a trained fingerprint model and run live single-person inference."""
+class NeuralPositionRunner:
+    """Serve the trained position ensemble — only if its stored evaluation
+    beats the dumb baselines (README rule 3) and the room geometry still
+    matches the one it was trained under."""
+
+    P_EMPTY = 0.3
+    P_OCCUPIED = 0.7
+    SIGMA_MAX_M = 1.5
 
     def __init__(self, model_path: Path):
         self.model_path = Path(model_path)
-        self.model: KnnFingerprint | None = None
+        self.ckpt: dict | None = None
         self.mtime: float | None = None
         self.error: str | None = None
 
     def _maybe_load(self) -> None:
         if not self.model_path.exists():
-            self.model = None
-            self.mtime = None
-            self.error = None
+            self.ckpt, self.mtime, self.error = None, None, None
             return
         mtime = self.model_path.stat().st_mtime
-        if self.model is not None and self.mtime == mtime:
+        if self.ckpt is not None and self.mtime == mtime:
             return
         try:
-            self.model = KnnFingerprint.from_dict(json.loads(self.model_path.read_text()))
-            self.mtime = mtime
-            self.error = None
+            self.ckpt = load_checkpoint(self.model_path)
+            self.mtime, self.error = mtime, None
         except Exception as exc:
-            self.model = None
-            self.error = str(exc)
+            self.ckpt, self.error = None, str(exc)
 
-    def infer(self, pipeline: Pipeline) -> dict:
+    def _model_info(self) -> dict | None:
+        if self.ckpt is None:
+            return None
+        ev = self.ckpt.get("eval") or {}
+        return {"path": str(self.model_path),
+                "created": (self.ckpt.get("meta") or {}).get("created"),
+                "beats_baselines": beats_baselines(ev),
+                "eval_summary": {"presence": ev.get("presence"),
+                                 "position": ev.get("position")},
+                "geometry_hash": self.ckpt.get("geometry_hash")}
+
+    def _live_window(self, pipeline: Pipeline) -> Window | None:
+        baselines = pipeline.baselines  # {(node, n_sc): RoomBaseline}
+        now = time.monotonic()
+        per_node: dict[int, tuple] = {}
+        for (node, n_sc), st in pipeline.streams.items():
+            items = st.window_items(now, WIN_S)
+            if len(items) < MIN_FRAMES:
+                continue
+            prev = per_node.get(node)
+            if prev is None or len(items) > len(prev[0]):
+                base = baselines.get((node, n_sc))
+                per_node[node] = (items, (base.mean.astype(np.float32),
+                                          base.std.astype(np.float32))
+                                  if base is not None else None)
+        nodes = {}
+        for node, (items, base) in per_node.items():
+            items = sorted(items, key=lambda x: x[0])
+            t = np.asarray([x[0] for x in items])
+            amp = np.stack([x[1] for x in items])
+            rssis = [x[2] for x in items]
+            nodes[node] = (build_node_image(t, amp, base),
+                           build_node_scalars(len(items), rssis, base is not None))
+        if not nodes:
+            return None
+        return Window(session_id="live", label="live", presence=-1, xy=None,
+                      nodes=nodes)
+
+    def infer(self, pipeline: Pipeline | None, room: dict | None) -> dict:
         self._maybe_load()
         if self.error:
-            return {"state": "unavailable", "unknown_reason": f"model load failed: {self.error}"}
-        if self.model is None:
-            return {"state": "unavailable", "unknown_reason": "no trained fingerprint model"}
-        has_empty = any(not label_is_presence(lab) for lab in self.model.labels)
-        has_anchor = any(isinstance(a, dict) and "x" in a and "y" in a
-                         for a in self.model.anchors)
-        if not has_empty or not has_anchor:
-            return {
-                "state": "unavailable",
-                "unknown_reason": "model needs both empty captures and anchor captures",
-                "model": self._model_info(),
-            }
-
-        meta = self.model.meta or {}
-        win_s = float(meta.get("win_s", 5.0))
-        bins = int(meta.get("bins", 8))
-        min_frames = int(meta.get("min_frames", 4))
-        k = int(meta.get("k", 5))
-        now = time.monotonic()
-        streams = {}
-        for key, st in pipeline.streams.items():
-            items = st.window_items(now, win_s)
-            if items:
-                streams[key] = items
-        feats = stream_feature_dict(streams, bins=bins, min_frames=min_frames)
-        if not feats:
-            return {
-                "state": "unknown",
-                "unknown_reason": "not enough live CSI frames for model window",
-                "model": self._model_info(),
-            }
-        x = vectorize_feature_dict(feats, self.model.names)
-        pred = self.model.predict(x, k=k)
-        if not pred.get("presence"):
-            return {
-                "state": "empty",
-                "presence_score": pred.get("presence_score", 0.0),
-                "confidence": pred.get("confidence", 0.0),
-                "model": self._model_info(),
-            }
-        if pred.get("position") is None or pred.get("confidence", 0.0) < 0.35:
-            return {
-                "state": "unknown",
-                "unknown_reason": "model sees occupancy but position confidence is too low",
-                "presence_score": pred.get("presence_score", 0.0),
-                "confidence": pred.get("confidence", 0.0),
-                "model": self._model_info(),
-            }
-        return {
-            "state": "single_person",
-            "person": {
-                "x": float(pred["position"]["x"]),
-                "y": float(pred["position"]["y"]),
-                "confidence": float(pred.get("confidence", 0.0)),
-            },
-            "presence_score": pred.get("presence_score", 0.0),
-            "confidence": pred.get("confidence", 0.0),
-            "supports_max_people": int(meta.get("supports_max_people", 1)),
-            "model": self._model_info(),
-        }
-
-    def _model_info(self) -> dict:
-        meta = (self.model.meta if self.model else {}) or {}
-        return {
-            "path": str(self.model_path),
-            "created": meta.get("created"),
-            "rows": meta.get("rows"),
-            "sessions": meta.get("sessions"),
-            "labels": meta.get("labels"),
-        }
+            return {"state": "unavailable",
+                    "unknown_reason": f"model load failed: {self.error}"}
+        if self.ckpt is None:
+            return {"state": "unavailable",
+                    "unknown_reason": "no trained position model "
+                                      "(run scripts/ruview-lite.sh train)"}
+        info = self._model_info()
+        if not beats_baselines(self.ckpt.get("eval")):
+            return {"state": "unavailable", "model": info,
+                    "unknown_reason": "model does not beat dumb baselines on "
+                                      "held-out sessions — collect more data"}
+        room_hash = geometry_hash(room) if room else None
+        if room_hash != self.ckpt.get("geometry_hash"):
+            return {"state": "unavailable", "model": info,
+                    "unknown_reason": "room geometry changed since training — "
+                                      "re-record and retrain"}
+        if pipeline is None:
+            return {"state": "unknown", "model": info,
+                    "unknown_reason": "no live pipeline"}
+        win = self._live_window(pipeline)
+        if win is None:
+            return {"state": "unknown", "model": info,
+                    "unknown_reason": "not enough live CSI frames for a window"}
+        pred = predict_window(self.ckpt["members"], win, self.ckpt["node_index"],
+                              self.ckpt["xy_norm"], self.ckpt["train_embeddings"],
+                              self.ckpt["ood_p95"])
+        if pred is None:
+            return {"state": "unknown", "model": info,
+                    "unknown_reason": "no live node is known to the model — retrain"}
+        p = pred["presence_prob"]
+        common = {"presence_score": round(p, 3), "model": info,
+                  "n_nodes_used": pred["n_nodes_used"]}
+        if pred["ood_dist"] is not None and pred["ood_dist"] > pred["ood_p95"]:
+            return {"state": "unknown", **common,
+                    "unknown_reason": "input unlike anything in training data "
+                                      "(out-of-distribution)"}
+        if p <= self.P_EMPTY:
+            return {"state": "empty", **common}
+        if p < self.P_OCCUPIED:
+            return {"state": "unknown", **common,
+                    "unknown_reason": "presence confidence too low"}
+        if pred["sigma_m"] > self.SIGMA_MAX_M:
+            return {"state": "unknown", **common,
+                    "unknown_reason": "position uncertainty too high "
+                                      f"({pred['sigma_m']:.2f} m)"}
+        x, y = pred["xy_m"]
+        return {"state": "single_person", **common,
+                "person": {"x": round(float(x), 2), "y": round(float(y), 2),
+                           "sigma_m": round(pred["sigma_m"], 2),
+                           "confidence": round(p, 3)}}
 
 
 class UdpIngest(asyncio.DatagramProtocol):
@@ -337,7 +353,7 @@ class UdpIngest(asyncio.DatagramProtocol):
 
 
 async def make_app(pipeline: Pipeline, recorder: CaptureRecorder,
-                   monitor: FrameMonitor, position_model: PositionModelRunner) -> web.Application:
+                   monitor: FrameMonitor, position_model: NeuralPositionRunner) -> web.Application:
     app = web.Application()
     app["pipeline"] = pipeline
     app["recorder"] = recorder
@@ -453,11 +469,13 @@ def snapshot_doc(app: web.Application) -> dict:
     pipeline: Pipeline = app["pipeline"]
     recorder: CaptureRecorder = app["recorder"]
     monitor: FrameMonitor = app["monitor"]
-    position_model: PositionModelRunner = app["position_model"]
+    position_model: NeuralPositionRunner = app["position_model"]
     doc = pipeline.snapshot()
     doc["recording"] = recorder.status()
     doc["frame_monitor"] = monitor.snapshot()
-    doc["position"] = position_model.infer(pipeline)
+    room_p = STATE_DIR / "room.json"
+    room = json.loads(room_p.read_text()) if room_p.exists() else None
+    doc["position"] = position_model.infer(pipeline, room)
     return doc
 
 
@@ -474,7 +492,7 @@ async def main() -> None:
     room_path = STATE_DIR / "room.json"
     recorder = CaptureRecorder(CAPTURE_DIR, room_path, STATE_DIR / "baseline.json")
     monitor = FrameMonitor()
-    position_model = PositionModelRunner(MODEL_PATH)
+    position_model = NeuralPositionRunner(MODEL_PATH)
     app = await make_app(pipeline, recorder, monitor, position_model)
 
     if args.replay:
