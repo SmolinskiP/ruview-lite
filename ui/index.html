@@ -1,0 +1,949 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ruview-lite</title>
+<!-- three.js r128 + OrbitControls: same CDN set as the parent repo's demos -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+<style>
+  /* palette: dataviz reference instance, dark mode (deliberate single theme) */
+  :root {
+    --page: #0d0d0d; --surface: #1a1a19; --surface-2: #232322;
+    --ink: #ffffff; --ink-2: #c3c2b7; --muted: #898781;
+    --grid: #2c2c2a; --baseline: #383835; --border: rgba(255,255,255,0.10);
+    --heat: #3987e5;
+    --good: #0ca30c; --warn: #fab219; --serious: #ec835a; --critical: #d03b3b;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    background: var(--page); color: var(--ink);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+    height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; gap: 10px; padding: 10px 16px;
+    border-bottom: 1px solid var(--border); flex-wrap: wrap;
+  }
+  header h1 { font-size: 16px; font-weight: 600; letter-spacing: .04em; }
+  header h1 span { color: var(--muted); font-weight: 400; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--border); color: var(--ink-2); background: var(--surface);
+  }
+  .badge .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .badge.live .dot { background: var(--good); }
+  .badge.replay { color: var(--warn); border-color: var(--warn); }
+  .badge.replay .dot { background: var(--warn); }
+  .badge.uncal { color: var(--serious); border-color: var(--serious); }
+  .badge.uncal .dot { background: var(--serious); }
+  .badge.ready .dot { background: var(--good); }
+  .badge.rec { color: var(--critical); border-color: var(--critical); }
+  .badge.rec .dot { background: var(--critical); box-shadow: 0 0 12px rgba(208,59,59,.6); }
+  .presence {
+    margin-left: auto; padding: 6px 18px; border-radius: 10px;
+    font-size: 15px; font-weight: 700; letter-spacing: .06em;
+    background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+    transition: all .3s;
+  }
+  .presence.on {
+    color: #fff; background: rgba(57,135,229,.18);
+    border-color: var(--heat); box-shadow: 0 0 18px rgba(57,135,229,.35);
+  }
+  button {
+    background: var(--surface-2); color: var(--ink); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 14px; font: inherit; cursor: pointer;
+  }
+  select, input {
+    background: var(--surface-2); color: var(--ink); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; font: inherit;
+  }
+  button:hover { border-color: var(--muted); }
+  button.active { border-color: var(--heat); color: var(--heat); }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; padding: 6px 12px; }
+  .seg button.active { background: rgba(57,135,229,.15); }
+  main { flex: 1; display: flex; min-height: 0; }
+  #stage { flex: 1; position: relative; background: var(--page); }
+  #plan, #three { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #tools {
+    position: absolute; top: 10px; left: 10px; display: flex; gap: 6px;
+    background: rgba(26,26,25,.9); padding: 6px; border-radius: 10px;
+    border: 1px solid var(--border); z-index: 3;
+  }
+  #hint {
+    position: absolute; bottom: 10px; left: 10px; color: var(--muted);
+    font-size: 12px; background: rgba(26,26,25,.85); padding: 4px 10px;
+    border-radius: 8px; max-width: 60%; z-index: 3;
+  }
+  aside {
+    width: 270px; border-left: 1px solid var(--border); padding: 12px;
+    overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
+    background: var(--page);
+  }
+  .card { background: var(--surface); border: 1px solid var(--border);
+          border-radius: 10px; padding: 10px 12px; }
+  .card h3 { font-size: 13px; display: flex; align-items: center; gap: 8px; }
+  .card h3 .swatch { width: 10px; height: 10px; border-radius: 3px; }
+  .card h3 .off { color: var(--critical); font-weight: 400; margin-left: auto; font-size: 11px; }
+  .card .nums { color: var(--ink-2); font-size: 12px; margin-top: 4px;
+                display: flex; gap: 10px; font-variant-numeric: tabular-nums; }
+  .card .nums b { color: var(--ink); font-weight: 600; }
+  .spark { width: 100%; height: 34px; margin-top: 6px; display: block; }
+  .caltext { font-size: 12px; color: var(--ink-2); }
+  .caltext .warn { color: var(--serious); }
+  #terminal {
+    height: 150px; border-top: 1px solid var(--border);
+    background: #080808; display: flex; flex-direction: column; min-height: 120px;
+  }
+  #terminalHead {
+    height: 30px; display: flex; align-items: center; gap: 12px;
+    padding: 0 12px; color: var(--ink-2); font-size: 12px;
+    border-bottom: 1px solid var(--border); background: var(--surface);
+  }
+  #terminalHead b { color: var(--ink); font-weight: 600; }
+  #terminalBody {
+    flex: 1; overflow: auto; padding: 8px 12px;
+    font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #d8d8d0; white-space: pre;
+  }
+  .term-muted { color: var(--muted); }
+  .term-live { color: var(--good); }
+  .term-warn { color: var(--warn); }
+</style>
+</head>
+<body>
+<header>
+  <h1>ruview-lite <span>· WiFi CSI sensing</span></h1>
+  <span class="badge" id="srcBadge"><span class="dot"></span><span id="srcTxt">…</span></span>
+  <span class="badge" id="calBadge"><span class="dot"></span><span id="calTxt">…</span></span>
+  <span class="seg">
+    <button id="v2d" class="active">2D</button>
+    <button id="v3d">3D</button>
+  </span>
+  <button id="calBtn">Calibrate (60 s)</button>
+  <select id="recLabel" title="Capture session label">
+    <option value="empty">empty</option>
+    <option value="walking">walking</option>
+    <option value="standing">standing</option>
+    <option value="anchor">anchor</option>
+  </select>
+  <button id="anchorBtn" style="display:none">Pick anchor</button>
+  <span class="badge" id="anchorBadge" style="display:none"><span class="dot"></span><span id="anchorTxt">no anchor</span></span>
+  <button id="recBtn">Record</button>
+  <span class="badge" id="recBadge"><span class="dot"></span><span id="recTxt">REC OFF</span></span>
+  <button id="editBtn">Edit map</button>
+  <span class="presence" id="presence">—</span>
+</header>
+<main>
+  <div id="stage">
+    <canvas id="plan"></canvas>
+    <canvas id="three" style="display:none"></canvas>
+    <div id="tools" style="display:none">
+      <button data-tool="wall">Wall</button>
+      <button data-tool="ap">AP</button>
+      <button data-tool="node">Node</button>
+      <select id="nodePick" style="display:none; background:var(--surface-2);
+              color:var(--ink); border:1px solid var(--border); border-radius:8px;
+              padding:6px 8px; font:inherit; width:190px;"></select>
+      <button data-tool="erase">Erase</button>
+      <button id="doneBtn">Done</button>
+    </div>
+    <div id="hint"></div>
+  </div>
+  <aside id="cards"></aside>
+</main>
+<section id="terminal">
+  <div id="terminalHead">
+    <b>Live frames</b>
+    <span id="frameTotal">0 frames</span>
+    <span class="term-muted">CSI preview: amplitude stats + 16-bin subcarrier profile; RSSI is auxiliary</span>
+  </div>
+  <div id="terminalBody">waiting for ESP frames...</div>
+</section>
+<script>
+"use strict";
+const NODE_COLORS = ["#3987e5","#199e70","#c98500","#008300","#9085e9","#e66767","#d55181","#d95926"];
+const nodeColor = id => NODE_COLORS[(id - 1 + 8) % 8];
+
+// ── shared state ─────────────────────────────────────────────────────────
+let room = { width_m: 7, height_m: 2, walls: [], ap: null, nodes: [] };
+let state = null;
+const history = new Map();
+const smooth = new Map();               // node_id -> eased disturbance
+let lastRenderedFrameSeq = 0;
+let edit = { on: false, tool: null, draft: null, drag: null };
+let mode3d = false;
+let anchorPick = false;
+let selectedAnchor = null;
+
+// ═══════════════════════════════════════════════════════════════════════
+//  HEAT FIELD — reserved for trained / validated position output.
+//  Do not render a fake person estimate from raw link activity. CSI link
+//  activity is visible in the terminal; map position requires calibration
+//  anchors + a model that beats a baseline on held-out data.
+// ═══════════════════════════════════════════════════════════════════════
+const CELL = 0.1;                        // meters per field cell
+let fw = 0, fh = 0, fx0 = 0, fy0 = 0, field = null;
+// Fixed absolute scale (no auto-gain): field value that renders white-hot.
+// Auto-gain was tried and rejected — it normalizes whatever is currently
+// the max up to "hot", so a quiet room looked ablaze. With a fixed scale,
+// dim = weak disturbance, white = strong, always comparable over time.
+// 2.0 ≈ two overlapping links at the presence threshold (DISTURB_ON+).
+const FIELD_SCALE = 2.0;
+const heatCv = document.createElement("canvas");
+const heatCtx = heatCv.getContext("2d");
+
+function geomBBox(pad = 1.5) {
+  const xs = [], ys = [];
+  for (const w of room.walls) { xs.push(w.x1, w.x2); ys.push(w.y1, w.y2); }
+  for (const n of room.nodes) { xs.push(n.x); ys.push(n.y); }
+  if (room.ap) { xs.push(room.ap.x); ys.push(room.ap.y); }
+  if (!xs.length) return { x0: -4, y0: -3, x1: 4, y1: 3 };
+  return { x0: Math.min(...xs) - pad, y0: Math.min(...ys) - pad,
+           x1: Math.max(...xs) + pad, y1: Math.max(...ys) + pad };
+}
+
+function fieldInit() {
+  const b = geomBBox(1.0);
+  fx0 = b.x0; fy0 = b.y0;
+  fw = Math.min(600, Math.max(4, Math.round((b.x1 - b.x0) / CELL)));
+  fh = Math.min(600, Math.max(4, Math.round((b.y1 - b.y0) / CELL)));
+  field = new Float32Array(fw * fh);
+  heatCv.width = fw; heatCv.height = fh;
+}
+
+const DECAY = 0.86;
+function fieldStep() {
+  if (!field) return;
+  for (let i = 0; i < field.length; i++) field[i] *= DECAY;
+}
+
+// colormap: page → deep blue → heat blue → pale blue → white
+const STOPS = [
+  [0.00,  13, 13, 13, 0],
+  [0.25,  16, 66, 129, 120],
+  [0.55,  57, 135, 229, 200],
+  [0.80, 134, 182, 239, 235],
+  [1.00, 255, 255, 255, 255],
+];
+function colormap(v) {
+  for (let i = 1; i < STOPS.length; i++) {
+    if (v <= STOPS[i][0]) {
+      const [t0, ...a] = STOPS[i - 1], [t1, ...b] = STOPS[i];
+      const u = (v - t0) / (t1 - t0);
+      return a.map((c, j) => c + (b[j] - c) * u);
+    }
+  }
+  return STOPS[STOPS.length - 1].slice(1);
+}
+function heatRender() {
+  if (!field) return;
+  const img = heatCtx.createImageData(fw, fh);
+  for (let i = 0; i < field.length; i++) {
+    const v = Math.min(1, field[i] / FIELD_SCALE);
+    const [r, g, b, a] = colormap(Math.pow(v, 0.85));
+    img.data[i*4] = r; img.data[i*4+1] = g; img.data[i*4+2] = b; img.data[i*4+3] = a;
+  }
+  heatCtx.putImageData(img, 0, 0);
+}
+
+// ═══ 2D view ═════════════════════════════════════════════════════════════
+// Infinite canvas: pan by dragging, zoom with the wheel. The "room" has no
+// bounding box — draw the whole house; the grid extends forever.
+const cv = document.getElementById("plan"), ctx = cv.getContext("2d");
+let view = { s: 80, ox: 0, oy: 0 };      // px per meter + screen offset (device px)
+let viewInited = false;
+function resize() {
+  cv.width = cv.clientWidth * devicePixelRatio;
+  cv.height = cv.clientHeight * devicePixelRatio;
+  if (!viewInited && cv.width) fitView();
+}
+function fitView() {
+  const b = geomBBox();
+  const w = b.x1 - b.x0, h = b.y1 - b.y0;
+  view.s = Math.max(15, Math.min(220 * devicePixelRatio,
+                                 Math.min(cv.width / w, cv.height / h)));
+  view.ox = cv.width / 2 - (b.x0 + w / 2) * view.s;
+  view.oy = cv.height / 2 - (b.y0 + h / 2) * view.s;
+  viewInited = true;
+}
+const px = p => [view.ox + p.x * view.s, view.oy + p.y * view.s];
+function evPx(ev) {
+  const r = cv.getBoundingClientRect();
+  return [(ev.clientX - r.left) * devicePixelRatio,
+          (ev.clientY - r.top) * devicePixelRatio];
+}
+function toM(ev) {
+  const [sx, sy] = evPx(ev);
+  return { x: (sx - view.ox) / view.s, y: (sy - view.oy) / view.s };
+}
+window.addEventListener("resize", resize);
+
+let pan = null;                           // {sx, sy, ox, oy}
+cv.addEventListener("wheel", ev => {
+  ev.preventDefault();
+  const [sx, sy] = evPx(ev);
+  const p = { x: (sx - view.ox) / view.s, y: (sy - view.oy) / view.s };
+  view.s = Math.max(8, Math.min(400 * devicePixelRatio,
+                                view.s * Math.exp(-ev.deltaY * 0.0012)));
+  view.ox = sx - p.x * view.s;
+  view.oy = sy - p.y * view.s;
+}, { passive: false });
+
+function draw2d() {
+  resize();
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  const S = view.s;
+
+  // infinite grid over the visible region, adaptive step
+  const vx0 = -view.ox / S, vx1 = (cv.width - view.ox) / S;
+  const vy0 = -view.oy / S, vy1 = (cv.height - view.oy) / S;
+  let step = 0.5;
+  while (step * S < 26 * devicePixelRatio) step *= 2;
+  ctx.lineWidth = 1;
+  for (let x = Math.floor(vx0 / step) * step; x <= vx1; x += step) {
+    ctx.strokeStyle = Math.abs(x % (step * 4)) < 1e-6 ? "#383835" : "#2c2c2a";
+    const [X] = px({x, y: 0});
+    ctx.beginPath(); ctx.moveTo(X, 0); ctx.lineTo(X, cv.height); ctx.stroke();
+  }
+  for (let y = Math.floor(vy0 / step) * step; y <= vy1; y += step) {
+    ctx.strokeStyle = Math.abs(y % (step * 4)) < 1e-6 ? "#383835" : "#2c2c2a";
+    const [, Y] = px({x: 0, y});
+    ctx.beginPath(); ctx.moveTo(0, Y); ctx.lineTo(cv.width, Y); ctx.stroke();
+  }
+
+  // heat field (registered to its bbox in meters)
+  if (!edit.on && field) {
+    const [hx, hy] = px({x: fx0, y: fy0});
+    const hw = fw * CELL * S, hh = fh * CELL * S;
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.filter = `blur(${Math.max(2, S * 0.06)}px)`;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.drawImage(heatCv, hx, hy, hw, hh);
+    ctx.drawImage(heatCv, hx, hy, hw, hh);             // double pass = glow
+    ctx.restore();
+  }
+
+  // caption + scale (fixed to screen)
+  ctx.fillStyle = "#898781"; ctx.font = `${11*devicePixelRatio}px system-ui`;
+  const pos = state?.position;
+  const posTxt = pos?.state === "single_person" ? "model position"
+             : pos?.state === "empty" ? "model: empty"
+             : pos?.state === "unknown" ? "model: unknown"
+             : "position disabled until trained calibration model";
+  ctx.fillText(`grid ${step} m · scroll = zoom · drag = pan · ${posTxt}`,
+               10 * devicePixelRatio, 20 * devicePixelRatio);
+
+  // walls
+  ctx.strokeStyle = "#c3c2b7"; ctx.lineWidth = 4; ctx.lineCap = "round";
+  for (const w of room.walls) {
+    const [x1, y1] = px({x: w.x1, y: w.y1}), [x2, y2] = px({x: w.x2, y: w.y2});
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+  }
+  if (edit.draft) {
+    ctx.strokeStyle = "#898781"; ctx.setLineDash([6, 6]);
+    const [x1, y1] = px(edit.draft.a), [x2, y2] = px(edit.draft.b);
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  if (selectedAnchor) {
+    const [ax, ay] = px(selectedAnchor);
+    ctx.save();
+    ctx.strokeStyle = "#fab219";
+    ctx.fillStyle = "rgba(250,178,25,.16)";
+    ctx.lineWidth = 2 * devicePixelRatio;
+    ctx.beginPath(); ctx.arc(ax, ay, Math.max(8, S * 0.22), 0, 7); ctx.fill(); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(ax - 8 * devicePixelRatio, ay);
+    ctx.lineTo(ax + 8 * devicePixelRatio, ay);
+    ctx.moveTo(ax, ay - 8 * devicePixelRatio);
+    ctx.lineTo(ax, ay + 8 * devicePixelRatio);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  if (!edit.on && state?.position?.state === "single_person" && state.position.person) {
+    const p = state.position.person;
+    const [ex, ey] = px(p);
+    const conf = Math.max(0.15, Math.min(1, p.confidence || 0));
+    ctx.save();
+    ctx.strokeStyle = `rgba(255,255,255,${0.45 + conf * 0.45})`;
+    ctx.fillStyle = `rgba(57,135,229,${0.18 + conf * 0.24})`;
+    ctx.lineWidth = 2 * devicePixelRatio;
+    ctx.beginPath(); ctx.arc(ex, ey, Math.max(10, S * 0.35), 0, Math.PI * 2);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#ffffff";
+    ctx.font = `${11*devicePixelRatio}px system-ui`;
+    ctx.fillText(`${Math.round(conf * 100)}%`, ex + 12 * devicePixelRatio, ey - 10 * devicePixelRatio);
+    ctx.restore();
+  }
+
+  // AP
+  if (room.ap) {
+    const [x, y] = px(room.ap);
+    ctx.fillStyle = "#0d0d0d"; ctx.strokeStyle = "#c3c2b7"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(x, y, 11 * devicePixelRatio / 1.5, 0, 7); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#c3c2b7"; ctx.font = `bold ${10*devicePixelRatio}px system-ui`;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText("AP", x, y);
+    ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+  }
+
+  // nodes
+  for (const nd of room.nodes) {
+    const [x, y] = px(nd);
+    if (nd.planned) {   // planning ghost: dashed outline, never carries data
+      ctx.strokeStyle = "#898781"; ctx.lineWidth = 2; ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.arc(x, y, 9 * devicePixelRatio / 1.5, 0, 7); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#898781"; ctx.font = `bold ${9*devicePixelRatio}px system-ui`;
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(nd.label || "P", x, y);
+      ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+      continue;
+    }
+    const live = state?.nodes?.find(v => v.id === nd.id);
+    const col = nodeColor(nd.id);
+    const d = smooth.get(nd.id) ?? 0;
+    if (live?.alive && !edit.on) {
+      const pulse = 1 + 0.15 * Math.sin(performance.now() / 300);
+      const r = (12 + Math.min(26, d * 18)) * pulse * devicePixelRatio / 1.5;
+      ctx.strokeStyle = col; ctx.globalAlpha = 0.35 + Math.min(0.45, d * 0.3);
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+    ctx.fillStyle = live?.alive ? col : "#383835";
+    ctx.strokeStyle = "#0d0d0d"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(x, y, 9 * devicePixelRatio / 1.5, 0, 7); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#fff"; ctx.font = `bold ${10*devicePixelRatio}px system-ui`;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(nd.id, x, y);
+    ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+  }
+}
+
+// ═══ 3D view (three.js r128, ruvlo demo style) ══════════════════════════
+let three = null;
+function initThree() {
+  const canvas = document.getElementById("three");
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  renderer.setPixelRatio(devicePixelRatio);
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0d0d0d);
+  scene.fog = new THREE.Fog(0x0d0d0d, 12, 30);
+  const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
+  camera.position.set(0, 4.5, Math.max(room.width_m, 5) * 0.9);
+  const controls = new THREE.OrbitControls(camera, canvas);
+  controls.target.set(0, 0, 0);
+  controls.maxPolarAngle = Math.PI / 2.05;
+  controls.enableDamping = true;
+
+  scene.add(new THREE.AmbientLight(0x404040, 1.2));
+  const dir = new THREE.DirectionalLight(0x9fb4cc, 0.5);
+  dir.position.set(3, 6, 2); scene.add(dir);
+
+  three = { renderer, scene, camera, controls, canvas,
+            dyn: new THREE.Group(), nodes: new Map() };
+  scene.add(three.dyn);
+  buildRoom3d();
+}
+
+let worldCenter = { x: 0, y: 0 };
+const toWorld = (x, y) => [x - worldCenter.x, y - worldCenter.y];
+
+function makeLabel(text, color) {
+  const c = document.createElement("canvas"); c.width = 128; c.height = 64;
+  const g = c.getContext("2d");
+  g.font = "bold 40px system-ui"; g.textAlign = "center"; g.textBaseline = "middle";
+  g.fillStyle = color; g.fillText(text, 64, 32);
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false }));
+  sp.scale.set(0.6, 0.3, 1);
+  return sp;
+}
+
+function buildRoom3d() {
+  if (!three) return;
+  const { dyn } = three;
+  while (dyn.children.length) dyn.remove(dyn.children[0]);
+  three.nodes.clear();
+
+  const b = geomBBox(1.0);
+  const bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+  worldCenter = { x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2 };
+  three.camera.position.set(0, Math.max(bw, bh) * 0.7, Math.max(bw, 5) * 0.9);
+
+  // floor
+  const floor = new THREE.Mesh(
+    new THREE.PlaneGeometry(bw, bh),
+    new THREE.MeshStandardMaterial({ color: 0x161615, roughness: 0.95 }));
+  floor.rotation.x = -Math.PI / 2; dyn.add(floor);
+
+  // heat plane — same heatCv texture as 2D, additive, registered to field bbox
+  const heatTex = new THREE.CanvasTexture(heatCv);
+  heatTex.magFilter = THREE.LinearFilter;
+  const heat = new THREE.Mesh(
+    new THREE.PlaneGeometry(fw * CELL, fh * CELL),
+    new THREE.MeshBasicMaterial({ map: heatTex, transparent: true,
+      blending: THREE.AdditiveBlending, depthWrite: false }));
+  heat.rotation.x = -Math.PI / 2; heat.position.y = 0.02;
+  const [hcx, hcz] = toWorld(fx0 + fw * CELL / 2, fy0 + fh * CELL / 2);
+  heat.position.x = hcx; heat.position.z = hcz;
+  dyn.add(heat);
+  three.heatTex = heatTex;
+
+  const gsize = Math.ceil(Math.max(bw, bh));
+  const grid = new THREE.GridHelper(gsize, gsize * 2, 0x2c2c2a, 0x2c2c2a);
+  grid.position.y = 0.01; dyn.add(grid);
+
+  // walls (0.9 m tall, translucent)
+  const wallMat = new THREE.MeshStandardMaterial({
+    color: 0xc3c2b7, transparent: true, opacity: 0.16, roughness: 0.8 });
+  for (const w of room.walls) {
+    const len = Math.hypot(w.x2 - w.x1, w.y2 - w.y1);
+    if (len < 0.05) continue;
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(len, 0.9, 0.06), wallMat);
+    const [cx, cy] = toWorld((w.x1 + w.x2) / 2, (w.y1 + w.y2) / 2);
+    mesh.position.set(cx, 0.45, cy);
+    mesh.rotation.y = -Math.atan2(w.y2 - w.y1, w.x2 - w.x1);
+    dyn.add(mesh);
+  }
+
+  // AP
+  if (room.ap) {
+    const ap = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.24, 0.16),
+      new THREE.MeshStandardMaterial({ color: 0x383835, emissive: 0xc3c2b7,
+                                       emissiveIntensity: 0.25 }));
+    const [x, z] = toWorld(room.ap.x, room.ap.y);
+    ap.position.set(x, 0.12, z); dyn.add(ap);
+    const lbl = makeLabel("AP", "#c3c2b7"); lbl.position.set(x, 0.55, z); dyn.add(lbl);
+  }
+
+  // nodes
+  for (const nd of room.nodes) {
+    if (nd.planned) {
+      const [gx, gz] = toWorld(nd.x, nd.y);
+      const ghost = new THREE.Mesh(new THREE.SphereGeometry(0.09, 16, 12),
+        new THREE.MeshBasicMaterial({ color: 0x898781, wireframe: true }));
+      ghost.position.set(gx, 0.35, gz); dyn.add(ghost);
+      const glbl = makeLabel(nd.label || "P", "#898781");
+      glbl.position.set(gx, 0.75, gz); dyn.add(glbl);
+      continue;
+    }
+    const col = new THREE.Color(nodeColor(nd.id));
+    const [x, z] = toWorld(nd.x, nd.y);
+    const g = new THREE.Group(); g.position.set(x, 0, z);
+    const orb = new THREE.Mesh(new THREE.SphereGeometry(0.09, 24, 16),
+      new THREE.MeshStandardMaterial({ color: col, emissive: col, emissiveIntensity: 0.6 }));
+    orb.position.y = 0.35; g.add(orb);
+    const pillar = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.35, 8),
+      new THREE.MeshStandardMaterial({ color: 0x383835 }));
+    pillar.position.y = 0.175; g.add(pillar);
+    const light = new THREE.PointLight(col, 0.0, 2.5); light.position.y = 0.4; g.add(light);
+    const lbl = makeLabel(String(nd.id), nodeColor(nd.id));
+    lbl.position.y = 0.75; g.add(lbl);
+    dyn.add(g);
+    three.nodes.set(nd.id, { orb, light });
+  }
+}
+
+function draw3d() {
+  const { renderer, scene, camera, controls, canvas } = three;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== w * devicePixelRatio) {
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h; camera.updateProjectionMatrix();
+  }
+  const t = performance.now() / 300;
+  for (const [id, { orb, light }] of three.nodes) {
+    const d = smooth.get(id) ?? 0;
+    const on = state?.nodes?.find(v => v.id === id)?.alive;
+    orb.material.emissiveIntensity = on ? 0.5 + Math.min(1.6, d) * (1 + 0.15*Math.sin(t)) : 0.05;
+    light.intensity = on ? Math.min(1.6, d * 1.1) : 0;
+  }
+  if (three.heatTex) three.heatTex.needsUpdate = true;
+  controls.update();
+  renderer.render(scene, camera);
+}
+
+// ═══ main loop ═══════════════════════════════════════════════════════════
+let lastField = 0;
+function loop(ts) {
+  if (ts - lastField > 100) { fieldStep(); heatRender(); lastField = ts; }
+  if (mode3d) { if (!three) initThree(); draw3d(); }
+  else draw2d();
+  requestAnimationFrame(loop);
+}
+
+// view toggle
+const v2dBtn = document.getElementById("v2d"), v3dBtn = document.getElementById("v3d");
+function setMode(three3d) {
+  mode3d = three3d;
+  document.getElementById("plan").style.display = three3d ? "none" : "";
+  document.getElementById("three").style.display = three3d ? "" : "none";
+  v2dBtn.classList.toggle("active", !three3d);
+  v3dBtn.classList.toggle("active", three3d);
+  if (three3d && edit.on) setEdit(false);
+  document.getElementById("editBtn").style.display = three3d ? "none" : "";
+}
+v2dBtn.onclick = () => setMode(false);
+v3dBtn.onclick = () => setMode(true);
+
+// ═══ map editing (2D only) ═══════════════════════════════════════════════
+const tools = document.getElementById("tools");
+const hint = document.getElementById("hint");
+document.getElementById("editBtn").onclick = () => setEdit(!edit.on);
+document.getElementById("doneBtn").onclick = () => setEdit(false);
+tools.querySelectorAll("[data-tool]").forEach(b => b.onclick = () => {
+  edit.tool = b.dataset.tool;
+  tools.querySelectorAll("[data-tool]").forEach(x => x.classList.toggle("active", x === b));
+  setHint();
+});
+function setEdit(on) {
+  edit = { on, tool: null, draft: null, drag: null };
+  tools.style.display = on ? "flex" : "none";
+  document.getElementById("editBtn").classList.toggle("active", on);
+  setHint();
+  if (!on) { saveRoom(); fieldInit(); buildRoom3d(); }
+}
+function setHint() {
+  hint.textContent = !edit.on ? "" : ({
+    wall: "Drag to draw a wall (snaps to 0.25 m).",
+    ap: "Click to place your WiFi router (AP).",
+    node: "Pick which node from the dropdown, then click the map. Tip: NOT next to the AP.",
+    erase: "Click a wall / node / AP to remove it.",
+  })[edit.tool] || "Pick a tool. Drag markers to move them.";
+  refreshNodePick();
+}
+
+// Node placement is bound to reality: the dropdown offers only nodes that
+// are actually streaming and not yet on the map, plus "planned" ghosts
+// (placement planning markers that never pretend to carry data).
+const nodePick = document.getElementById("nodePick");
+function refreshNodePick() {
+  const show = edit.on && edit.tool === "node";
+  nodePick.style.display = show ? "" : "none";
+  if (!show) return;
+  const placed = new Set(room.nodes.filter(n => !n.planned).map(n => n.id));
+  const avail = (state?.nodes || []).filter(n => !placed.has(n.id));
+  // rebuild only when the SET of available nodes changes — rebuilding every
+  // WS tick resized the select and made the toolbar jitter under the cursor
+  const sig = avail.map(n => n.id).join(",");
+  if (sig === nodePick.dataset.sig) return;
+  nodePick.dataset.sig = sig;
+  const prev = nodePick.value;
+  nodePick.innerHTML =
+    avail.map(n => `<option value="${n.id}">Node ${n.id} · ~${Math.round(n.rate_hz)} Hz</option>`).join("") +
+    `<option value="planned">planned (no data yet)</option>` +
+    (avail.length ? "" : `<option value="" disabled>all streaming nodes placed</option>`);
+  if ([...nodePick.options].some(o => o.value === prev)) nodePick.value = prev;
+}
+const snap = v => Math.round(v * 4) / 4;
+function nearest(p) {
+  const hit = (q, r) => Math.hypot(q.x - p.x, q.y - p.y) < r;
+  for (const nd of room.nodes) if (hit(nd, 0.3)) return { kind: "node", ref: nd };
+  if (room.ap && hit(room.ap, 0.3)) return { kind: "ap", ref: room.ap };
+  for (const w of room.walls) {
+    const t = Math.max(0, Math.min(1,
+      ((p.x-w.x1)*(w.x2-w.x1)+(p.y-w.y1)*(w.y2-w.y1)) /
+      ((w.x2-w.x1)**2+(w.y2-w.y1)**2 + 1e-9)));
+    const q = { x: w.x1 + t*(w.x2-w.x1), y: w.y1 + t*(w.y2-w.y1) };
+    if (hit(q, 0.2)) return { kind: "wall", ref: w };
+  }
+  return null;
+}
+cv.addEventListener("pointerdown", ev => {
+  cv.setPointerCapture(ev.pointerId);
+  if (!edit.on) {
+    if (anchorPick) {
+      const p = toM(ev);
+      selectedAnchor = { x: snap(p.x), y: snap(p.y) };
+      anchorPick = false;
+      updateAnchorUi();
+      return;
+    }
+    pan = { sx: evPx(ev)[0], sy: evPx(ev)[1], ox: view.ox, oy: view.oy };
+    return;
+  }
+  const p = toM(ev);
+  if (edit.tool === "wall") edit.draft = { a: {x: snap(p.x), y: snap(p.y)}, b: p };
+  else if (edit.tool === "ap") room.ap = { x: snap(p.x), y: snap(p.y) };
+  else if (edit.tool === "node") {
+    const v = nodePick.value;
+    if (v === "planned") {
+      const n = room.nodes.filter(nd => nd.planned).length + 1;
+      room.nodes.push({ planned: true, label: `P${n}`, x: snap(p.x), y: snap(p.y) });
+    } else if (v) {
+      room.nodes.push({ id: +v, x: snap(p.x), y: snap(p.y) });
+    } else {
+      hint.textContent = "No unplaced streaming nodes — use 'planned' for future ESPs.";
+      return;
+    }
+    refreshNodePick();
+  } else if (edit.tool === "erase") {
+    const n = nearest(p);
+    if (n?.kind === "node") room.nodes = room.nodes.filter(v => v !== n.ref);
+    else if (n?.kind === "ap") room.ap = null;
+    else if (n?.kind === "wall") room.walls = room.walls.filter(v => v !== n.ref);
+  } else {
+    const n = nearest(p);
+    if (n && n.kind !== "wall") edit.drag = n;
+    else pan = { sx: evPx(ev)[0], sy: evPx(ev)[1], ox: view.ox, oy: view.oy };
+  }
+});
+cv.addEventListener("pointermove", ev => {
+  if (pan) {
+    const [sx, sy] = evPx(ev);
+    view.ox = pan.ox + (sx - pan.sx);
+    view.oy = pan.oy + (sy - pan.sy);
+    return;
+  }
+  if (!edit.on) return;
+  const p = toM(ev);
+  if (edit.draft) edit.draft.b = { x: snap(p.x), y: snap(p.y) };
+  if (edit.drag) { edit.drag.ref.x = snap(p.x); edit.drag.ref.y = snap(p.y); }
+});
+cv.addEventListener("pointerup", () => {
+  pan = null;
+  if (edit.draft) {
+    const { a, b } = edit.draft;
+    if (Math.hypot(b.x - a.x, b.y - a.y) > 0.2)
+      room.walls.push({ x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+    edit.draft = null;
+  }
+  if (edit.drag?.kind === "node")
+    hint.textContent = "Moved a node marker — if you physically moved the ESP, recalibrate!";
+  edit.drag = null;
+});
+
+async function saveRoom() {
+  await fetch("/api/room", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(room),
+  });
+}
+async function loadRoom() {
+  room = await (await fetch("/api/room")).json();
+}
+
+// ═══ calibration ═════════════════════════════════════════════════════════
+document.getElementById("calBtn").onclick = async () => {
+  if (!confirm("Empty-room calibration: leave the sensed area now. 60 s recording starts on OK."))
+    return;
+  await fetch("/api/calibrate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ duration_s: 60 }),
+  });
+};
+
+// ═══ capture sessions ════════════════════════════════════════════════════
+const recLabelEl = document.getElementById("recLabel");
+const anchorBtn = document.getElementById("anchorBtn");
+const anchorBadge = document.getElementById("anchorBadge");
+const anchorTxt = document.getElementById("anchorTxt");
+function updateAnchorUi() {
+  const show = recLabelEl.value === "anchor";
+  anchorBtn.style.display = show ? "" : "none";
+  anchorBadge.style.display = show ? "" : "none";
+  anchorBtn.classList.toggle("active", anchorPick);
+  anchorTxt.textContent = selectedAnchor
+    ? `${selectedAnchor.x.toFixed(2)}, ${selectedAnchor.y.toFixed(2)} m`
+    : "no anchor";
+}
+recLabelEl.onchange = updateAnchorUi;
+anchorBtn.onclick = () => {
+  if (mode3d) setMode(false);
+  if (edit.on) setEdit(false);
+  anchorPick = !anchorPick;
+  updateAnchorUi();
+};
+document.getElementById("recBtn").onclick = async () => {
+  const rec = state?.recording;
+  if (rec?.state === "recording") {
+    await fetch("/api/recording/stop", { method: "POST" });
+    return;
+  }
+  const label = recLabelEl.value;
+  if (label === "anchor" && !selectedAnchor) {
+    alert("Pick an anchor point on the map first.");
+    return;
+  }
+  const note = label === "anchor" ? `anchor ${selectedAnchor.x},${selectedAnchor.y}` : "";
+  await fetch("/api/recording/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ label, note, anchor: label === "anchor" ? selectedAnchor : null }),
+  });
+};
+
+// ═══ sidebar cards ═══════════════════════════════════════════════════════
+const cards = document.getElementById("cards");
+function renderCards() {
+  if (!state) return;
+  let html = "";
+  for (const n of state.nodes || []) {
+    const col = nodeColor(n.id);
+    const onMap = room.nodes.some(v => !v.planned && v.id === n.id);
+    const flag = !n.alive ? '<span class="off">offline</span>'
+               : !onMap ? '<span class="off">NOT ON MAP → Edit map → Node</span>' : "";
+    const streams = n.streams.map(s =>
+      `${s.n_sc}sc ${Math.round(s.rate_hz)} Hz${s.calibrated ? "" : " ⚠uncal"}`).join(" · ");
+    html += `<div class="card">
+      <h3><span class="swatch" style="background:${col}"></span>
+          Node ${n.id} ${flag}</h3>
+      <div class="nums"><span>dist <b>${(n.disturbance ?? 0).toFixed(2)}</b></span>
+        <span>motion <b>${n.motion ?? "—"}</b></span>
+        <span>z <b>${n.presz ?? "—"}</b></span></div>
+      <div class="nums" style="color:var(--muted)">${streams}</div>
+      <canvas class="spark" data-node="${n.id}" width="240" height="34"></canvas>
+    </div>`;
+  }
+  const cal = state.calibration;
+  if (cal.warnings?.length)
+    html += `<div class="card caltext"><span class="warn">calibration warnings:</span><br>
+             ${cal.warnings.join("<br>")}</div>`;
+  if (cal.meta)
+    html += `<div class="card caltext">baseline: ${new Date(cal.meta.created*1000)
+             .toLocaleString()} · ${cal.meta.duration_s}s · source ${cal.meta.source}</div>`;
+  const pos = state.position || {};
+  const person = pos.person;
+  const posText = pos.state === "single_person" && person
+    ? `person: ${person.x.toFixed(2)}, ${person.y.toFixed(2)} m · conf ${Math.round((person.confidence || 0) * 100)}%`
+    : pos.unknown_reason || pos.state || "no model";
+  html += `<div class="card caltext">position model: ${pos.state || "unavailable"}<br>${posText}</div>`;
+  cards.innerHTML = html;
+  cards.querySelectorAll(".spark").forEach(c => {
+    const buf = history.get(+c.dataset.node) || [];
+    const g = c.getContext("2d");
+    g.clearRect(0, 0, c.width, c.height);
+    g.strokeStyle = "#383835"; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(0, c.height - 4); g.lineTo(c.width, c.height - 4); g.stroke();
+    if (buf.length < 2) return;
+    const max = Math.max(1.5, ...buf);
+    g.strokeStyle = nodeColor(+c.dataset.node); g.lineWidth = 2;
+    g.beginPath();
+    buf.forEach((v, i) => {
+      const x = i / (buf.length - 1) * (c.width - 4) + 2;
+      const y = c.height - 4 - (v / max) * (c.height - 10);
+      i ? g.lineTo(x, y) : g.moveTo(x, y);
+    });
+    g.stroke();
+  });
+}
+
+// ═══ badges / presence ═══════════════════════════════════════════════════
+function renderHeader() {
+  const src = document.getElementById("srcBadge");
+  const stxt = document.getElementById("srcTxt");
+  src.className = "badge";
+  if (!state || state.source === "no-data") stxt.textContent = "NO DATA";
+  else if (state.source === "replay") { src.classList.add("replay"); stxt.textContent = "REPLAY"; }
+  else { src.classList.add("live"); stxt.textContent = "LIVE"; }
+
+  const cal = document.getElementById("calBadge");
+  const ctxt = document.getElementById("calTxt");
+  cal.className = "badge";
+  const c = state?.calibration;
+  if (!c || c.state === "uncalibrated") { cal.classList.add("uncal"); ctxt.textContent = "UNCALIBRATED"; }
+  else if (c.state === "calibrating")
+    ctxt.textContent = `CALIBRATING ${Math.round(c.progress * 100)}%`;
+  else { cal.classList.add("ready"); ctxt.textContent = "CALIBRATED"; }
+
+  const pr = document.getElementById("presence");
+  const calibrated = c && c.state === "ready";
+  pr.classList.toggle("on", !!(state?.presence && calibrated));
+  pr.textContent = !calibrated ? "— calibrate first —"
+    : state.presence ? "PRESENCE" : "empty";
+
+  const rb = document.getElementById("recBadge");
+  const rt = document.getElementById("recTxt");
+  const recBtn = document.getElementById("recBtn");
+  const recLabel = document.getElementById("recLabel");
+  const rec = state?.recording;
+  rb.className = "badge";
+  if (rec?.state === "recording") {
+    rb.classList.add("rec");
+    rt.textContent = `REC ${rec.label} · ${rec.frames}`;
+    recBtn.textContent = "Stop";
+    recLabel.disabled = true;
+  } else {
+    rt.textContent = "REC OFF";
+    recBtn.textContent = "Record";
+    recLabel.disabled = false;
+  }
+}
+
+// ═══ live frame terminal ═════════════════════════════════════════════════
+function renderTerminal() {
+  const mon = state?.frame_monitor;
+  const body = document.getElementById("terminalBody");
+  const total = document.getElementById("frameTotal");
+  if (!mon || !mon.frames?.length) {
+    total.textContent = `${mon?.total || 0} frames`;
+    body.textContent = "waiting for ESP frames...";
+    return;
+  }
+  total.textContent = `${mon.total} frames`;
+  const rows = mon.frames.slice(-80).map(f => {
+    const ts = new Date(f.t * 1000).toLocaleTimeString();
+    const age = Math.max(0, Date.now() / 1000 - f.t).toFixed(1);
+    const tx = f.tx_mac ? ` tx=${f.tx_mac}` : "";
+    const ch = f.channel != null ? ` ch=${f.channel}` : "";
+    const src = f.src ? ` src=${f.src}` : "";
+    const delta = f.amp_delta == null ? "—" : f.amp_delta.toFixed(2);
+    const bins = sparkBins(f.amp_bins || []);
+    return `${ts}  #${String(f.seq).padStart(6)}  node=${f.node_id}  CSI amp μ=${num(f.amp_mean)} σ=${num(f.amp_std)} Δ=${delta} max=${num(f.amp_max)}  phaseσ=${num(f.phase_std)}  [${bins}]  rssi=${String(f.rssi).padStart(4)} dBm  sc=${String(f.subcarriers).padStart(3)}  ${f.magic}${ch}${tx}${src}  age=${age}s`;
+  });
+  body.textContent = rows.join("\n");
+  const newest = mon.frames[mon.frames.length - 1]?.seq || 0;
+  if (newest !== lastRenderedFrameSeq) {
+    body.scrollTop = body.scrollHeight;
+    lastRenderedFrameSeq = newest;
+  }
+}
+
+function num(v) {
+  return typeof v === "number" ? v.toFixed(2) : "—";
+}
+
+function sparkBins(values) {
+  if (!values.length) return "";
+  const chars = "▁▂▃▄▅▆▇█";
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const span = Math.max(1e-6, max - min);
+  return values.map(v => chars[Math.max(0, Math.min(chars.length - 1,
+    Math.floor((v - min) / span * (chars.length - 1))))]).join("");
+}
+
+// ═══ websocket ═══════════════════════════════════════════════════════════
+function connect() {
+  const ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onmessage = ev => {
+    state = JSON.parse(ev.data);
+    for (const n of state.nodes || []) {
+      const buf = history.get(n.id) || [];
+      buf.push(n.disturbance ?? 0);
+      if (buf.length > 60) buf.shift();
+      history.set(n.id, buf);
+    }
+    renderHeader(); renderCards(); renderTerminal();
+    if (nodePick.style.display !== "none") refreshNodePick();
+  };
+  ws.onclose = () => { state = null; renderHeader(); setTimeout(connect, 1500); };
+}
+
+loadRoom().then(() => {
+  fieldInit(); resize(); updateAnchorUi(); connect(); requestAnimationFrame(loop);
+});
+</script>
+</body>
+</html>
