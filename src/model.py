@@ -180,7 +180,7 @@ def _epoch(net, opt, batches, xy_norm, train: bool, augment: bool, g=None):
             opt.zero_grad()
             loss.backward()
             opt.step()
-        total += float(loss) * int(rows.sum())
+        total += float(loss.detach()) * int(rows.sum())
         count += int(rows.sum())
     return total / max(count, 1)
 
