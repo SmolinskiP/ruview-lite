@@ -293,6 +293,18 @@ def save_checkpoint(path, members, node_ids, xy_norm, geometry_hash, eval_report
     }, path)
 
 
+def beats_baselines(eval_report: dict | None) -> bool:
+    """README rule 3 as code. The server must not serve a model that fails
+    this; analysis/04 stores the LOSO report in the checkpoint for it."""
+    try:
+        p, q = eval_report["presence"], eval_report["position"]
+        return (float(p["net_acc"]) > float(p["majority_acc"])
+                and float(q["net_median_m"]) < float(q["centroid_median_m"])
+                and float(q["net_median_m"]) < float(q["knn_median_m"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def load_checkpoint(path) -> dict:
     doc = torch.load(path, map_location="cpu", weights_only=False)
     node_ids = doc["node_ids"]

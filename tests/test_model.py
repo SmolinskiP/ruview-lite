@@ -118,6 +118,30 @@ def test_checkpoint_roundtrip(tmp=Path(__file__).parent / "_ckpt_tmp.pt"):
     tmp.unlink()
 
 
+from model import beats_baselines  # noqa: E402
+
+
+def test_beats_baselines():
+    good = {"presence": {"net_acc": 0.95, "majority_acc": 0.60, "knn_acc": 0.80},
+            "position": {"net_median_m": 0.8, "centroid_median_m": 2.0,
+                         "knn_median_m": 1.5}}
+    assert beats_baselines(good) is True
+    tie = {"presence": {"net_acc": 0.60, "majority_acc": 0.60},
+           "position": {"net_median_m": 0.8, "centroid_median_m": 2.0,
+                        "knn_median_m": 1.5}}
+    assert beats_baselines(tie) is False
+    worse_pos = {"presence": {"net_acc": 0.95, "majority_acc": 0.60},
+                 "position": {"net_median_m": 1.6, "centroid_median_m": 2.0,
+                              "knn_median_m": 1.5}}
+    assert beats_baselines(worse_pos) is False
+    nan_pos = {"presence": {"net_acc": 0.95, "majority_acc": 0.60},
+               "position": {"net_median_m": float("nan"), "centroid_median_m": 2.0,
+                            "knn_median_m": 1.5}}
+    assert beats_baselines(nan_pos) is False, "NaN medians must not pass the gate"
+    assert beats_baselines(None) is False
+    assert beats_baselines({}) is False
+
+
 if __name__ == "__main__":
     torch.manual_seed(0)
     test_forward_shapes()
@@ -132,3 +156,5 @@ if __name__ == "__main__":
     print("test_train_ensemble_smoke: OK")
     test_checkpoint_roundtrip()
     print("test_checkpoint_roundtrip: OK")
+    test_beats_baselines()
+    print("test_beats_baselines: OK")
