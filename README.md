@@ -94,8 +94,9 @@ analysis/            numbered offline experiments; each writes its findings
 ## Running
 
 ```bash
-# venv with numpy lives at ../.venv (parent repo's)
-../.venv/bin/python analysis/01_presence_offline.py
+# own venv: numpy + aiohttp + torch (CPU); .venv/bin/python on POSIX,
+# .venv/Scripts/python.exe on Windows
+.venv/Scripts/python.exe analysis/01_presence_offline.py
 
 # live LAN server for ESP bring-up
 scripts/ruview-lite.sh start
@@ -141,19 +142,21 @@ The server hot-loads `state/fingerprint-model.json`. The UI may show a person
 marker only when `/api/state.position` is `single_person`; otherwise it shows
 `empty`, `unknown`, or why the model is unavailable.
 
-## First fingerprint model
+## Position model
 
-The model path is offline-first until real captures prove it works:
+The served model is a small PyTorch ensemble (design:
+`docs/superpowers/specs/2026-07-08-csi-position-model-design.md`). Train it
+from labeled captures:
 
 ```bash
-.venv/bin/python analysis/03_train_fingerprint.py data/captures/*.jsonl
+scripts/ruview-lite.sh train
 ```
 
-This builds 5 s CSI feature windows and trains a small kNN fingerprint model
-with no external ML dependency. The script reports held-out leave-one-session
-metrics next to dumb baselines:
-- presence vs majority-class baseline,
-- anchor position error vs centroid-of-training-anchors baseline.
-
-Do not wire the model into live output unless it beats those baselines on real
-ESP captures from this room.
+The trainer runs full leave-one-session-out evaluation against dumb baselines
+(majority class, anchor centroid, and the kNN fingerprint from
+`analysis/03_train_fingerprint.py`) and stores the report inside the
+checkpoint. **The server refuses to serve a checkpoint that does not beat
+those baselines** — until then `/api/state.position` reports `unavailable`
+with the reason. Moving a node or AP marker on the map invalidates previously
+recorded sessions (geometry hash mismatch); the UI warns when saving.
+`debug`-labeled sessions never enter training.

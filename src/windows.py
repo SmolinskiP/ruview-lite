@@ -58,11 +58,6 @@ def geometry_hash(room: dict) -> str:
     return hashlib.sha1(json.dumps(pts).encode()).hexdigest()[:12]
 
 
-def _pair_average(x: np.ndarray) -> np.ndarray:
-    """Average adjacent pairs along the last axis (HT40 128 SC -> 64)."""
-    return x.reshape(*x.shape[:-1], x.shape[-1] // 2, 2).mean(axis=-1)
-
-
 def build_node_image(t: np.ndarray, amp: np.ndarray,
                      base: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
     """One node's window -> [2, TIME_STEPS, N_SC] float32.
@@ -71,12 +66,20 @@ def build_node_image(t: np.ndarray, amp: np.ndarray,
     (per-subcarrier linear interpolation — robust to uneven arrival).
     ch1: z-score of ch0 against the empty-room baseline, clipped to ±Z_CLIP;
     zeros when no baseline is available.
+
+    Frames wider than N_SC are ESP-IDF CSI buffers with extra sections
+    appended (64/128/192 = LLTF / +HT-LTF / +STBC, JOURNAL experiment 02);
+    the first 64 entries are always the standard LLTF ordering, so we slice
+    that section rather than resample. Callers must not pass frames narrower
+    than N_SC.
     """
     amp = np.asarray(amp, dtype=np.float32)
-    if amp.shape[1] == 2 * N_SC:
-        amp = _pair_average(amp)
+    if amp.shape[1] < N_SC:
+        raise ValueError(f"frame has {amp.shape[1]} < {N_SC} subcarriers")
+    if amp.shape[1] > N_SC:
+        amp = amp[:, :N_SC]
         if base is not None:
-            base = (_pair_average(base[0]), _pair_average(base[1]))
+            base = (base[0][:N_SC], base[1][:N_SC])
     norm = amp / (amp.mean(axis=1, keepdims=True) + 1e-6)
     if len(t) > 1:
         grid = np.linspace(t[0], t[-1], TIME_STEPS)
@@ -140,7 +143,7 @@ def _window_nodes(frames: dict[tuple[int, int], list],
     """
     per_node: dict[int, tuple[int, list, tuple | None]] = {}
     for (node, n_sc), items in frames.items():
-        if len(items) < MIN_FRAMES:
+        if n_sc < N_SC or len(items) < MIN_FRAMES:
             continue
         prev = per_node.get(node)
         if prev is None or len(items) > prev[0]:

@@ -142,10 +142,10 @@ train_model() {
   fi
   (
     cd "$ROOT"
-    "$PYTHON" analysis/03_train_fingerprint.py "${captures[@]}" \
-      --model-out state/fingerprint-model.json
+    "$PYTHON" analysis/04_train_net.py "${captures[@]}" \
+      --model-out state/position-net.pt
   )
-  echo "model ready: $ROOT/state/fingerprint-model.json"
+  echo "model ready: $ROOT/state/position-net.pt"
   if pid_alive; then
     echo "server is running; model will hot-load on the next state tick"
   fi

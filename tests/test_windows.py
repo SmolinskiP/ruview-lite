@@ -71,11 +71,22 @@ def test_build_node_image():
     # no baseline -> z channel all zeros
     img2 = build_node_image(t, amp, None)
     assert np.all(img2[1] == 0.0)
-    # HT40: 128 SC pair-averaged down to 64
-    amp128 = rng.uniform(10, 40, (30, 128)).astype(np.float32)
-    base128 = (np.full(128, 1.0, np.float32), np.full(128, 0.05, np.float32))
-    img3 = build_node_image(t, amp128, base128)
-    assert img3.shape == (2, TIME_STEPS, 64)
+    # wider ESP-IDF buffers (128/190/192 = extra CSI sections) slice to the
+    # LLTF section and give the same image as the plain 64-SC frames
+    for width in (128, 190, 192):
+        extra = rng.uniform(10, 40, (30, width - 64)).astype(np.float32)
+        amp_wide = np.concatenate([amp, extra], axis=1)
+        base_wide = (np.concatenate([base[0], np.ones(width - 64, np.float32)]),
+                     np.concatenate([base[1], np.full(width - 64, 0.05, np.float32)]))
+        img3 = build_node_image(t, amp_wide, base_wide)
+        assert img3.shape == (2, TIME_STEPS, 64)
+        assert np.allclose(img3, img, atol=1e-6), f"width {width} must equal LLTF slice"
+    # narrower than LLTF is a caller error
+    try:
+        build_node_image(t, amp[:, :32], None)
+        raise AssertionError("must reject <64-SC frames")
+    except ValueError:
+        pass
 
 
 def test_build_node_scalars():

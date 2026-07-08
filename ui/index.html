@@ -42,6 +42,10 @@
   .badge.ready .dot { background: var(--good); }
   .badge.rec { color: var(--critical); border-color: var(--critical); }
   .badge.rec .dot { background: var(--critical); box-shadow: 0 0 12px rgba(208,59,59,.6); }
+  .badge.train .dot { background: var(--warn); }
+  .badge.train.ok .dot { background: var(--good); }
+  .badge.train.fail { color: var(--critical); border-color: var(--critical); }
+  .badge.train.fail .dot { background: var(--critical); }
   .presence {
     margin-left: auto; padding: 6px 18px; border-radius: 10px;
     font-size: 15px; font-weight: 700; letter-spacing: .06em;
@@ -62,6 +66,8 @@
   }
   button:hover { border-color: var(--muted); }
   button.active { border-color: var(--heat); color: var(--heat); }
+  button.danger { color: var(--serious); }
+  button:disabled { cursor: not-allowed; opacity: .5; }
   .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
   .seg button { border: 0; border-radius: 0; padding: 6px 12px; }
   .seg button.active { background: rgba(57,135,229,.15); }
@@ -112,6 +118,61 @@
   .term-muted { color: var(--muted); }
   .term-live { color: var(--good); }
   .term-warn { color: var(--warn); }
+  #dataPanel {
+    position: fixed; top: 58px; right: 12px; bottom: 12px; width: min(560px, calc(100vw - 24px));
+    display: none; flex-direction: column; gap: 10px; padding: 12px;
+    background: rgba(26,26,25,.98); border: 1px solid var(--border);
+    border-radius: 10px; z-index: 20; box-shadow: 0 20px 80px rgba(0,0,0,.45);
+  }
+  #dataPanel.open { display: flex; }
+  .panelHead { display: flex; align-items: center; gap: 8px; }
+  .panelHead h2 { font-size: 15px; font-weight: 650; margin-right: auto; }
+  .dataActions { display: flex; gap: 8px; flex-wrap: wrap; }
+  #captureList { overflow: auto; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  .captureRow {
+    display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+  }
+  .captureRow.bad { border-color: rgba(236,131,90,.5); }
+  .captureTitle { font-weight: 650; font-size: 13px; overflow-wrap: anywhere; }
+  .captureMeta { color: var(--ink-2); font-size: 12px; margin-top: 3px; }
+  .captureSkip { color: var(--serious); font-size: 12px; margin-top: 3px; }
+  #trainLog {
+    min-height: 72px; max-height: 160px; overflow: auto; white-space: pre-wrap;
+    color: #d8d8d0; background: #080808; border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px; font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (max-width: 760px) {
+    body { height: 100dvh; }
+    header {
+      padding: 8px; gap: 6px; overflow-x: auto; flex-wrap: nowrap;
+      scrollbar-width: thin;
+    }
+    header h1 { min-width: max-content; }
+    header h1 span { display: none; }
+    button, select, input { min-height: 38px; padding: 7px 10px; }
+    .presence { margin-left: 0; min-width: max-content; padding: 7px 10px; font-size: 13px; }
+    main { flex-direction: column; }
+    #stage { min-height: 48dvh; flex: 1 1 auto; }
+    aside {
+      width: 100%; max-height: 26dvh; border-left: 0; border-top: 1px solid var(--border);
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      padding: 8px; gap: 8px;
+    }
+    #terminal { height: 22dvh; min-height: 110px; }
+    #terminalHead { overflow-x: auto; white-space: nowrap; }
+    #tools {
+      top: auto; left: 8px; right: 8px; bottom: 8px; flex-wrap: wrap;
+      max-height: 42dvh; overflow: auto;
+    }
+    #hint { left: 8px; right: 8px; bottom: 62px; max-width: none; }
+    #dataPanel {
+      top: auto; left: 0; right: 0; bottom: 0; width: 100%; max-height: 78dvh;
+      border-radius: 12px 12px 0 0;
+    }
+    .captureRow { grid-template-columns: 1fr; }
+    .captureRow button { justify-self: start; }
+  }
 </style>
 </head>
 <body>
@@ -134,6 +195,8 @@
   <span class="badge" id="anchorBadge" style="display:none"><span class="dot"></span><span id="anchorTxt">no anchor</span></span>
   <button id="recBtn">Record</button>
   <span class="badge" id="recBadge"><span class="dot"></span><span id="recTxt">REC OFF</span></span>
+  <button id="dataBtn">Data</button>
+  <span class="badge train" id="trainBadge"><span class="dot"></span><span id="trainTxt">TRAIN IDLE</span></span>
   <button id="editBtn">Edit map</button>
   <span class="presence" id="presence">—</span>
 </header>
@@ -163,6 +226,19 @@
   </div>
   <div id="terminalBody">waiting for ESP frames...</div>
 </section>
+<section id="dataPanel" aria-label="Training data">
+  <div class="panelHead">
+    <h2>Training data</h2>
+    <button id="dataRefreshBtn">Refresh</button>
+    <button id="dataCloseBtn">Close</button>
+  </div>
+  <div class="dataActions">
+    <button id="trainBtn">Train model</button>
+    <span class="badge" id="captureSummary"><span class="dot"></span><span>0 captures</span></span>
+  </div>
+  <div id="captureList"></div>
+  <pre id="trainLog">No training run yet.</pre>
+</section>
 <script>
 "use strict";
 const NODE_COLORS = ["#3987e5","#199e70","#c98500","#008300","#9085e9","#e66767","#d55181","#d95926"];
@@ -178,6 +254,8 @@ let edit = { on: false, tool: null, draft: null, drag: null };
 let mode3d = false;
 let anchorPick = false;
 let selectedAnchor = null;
+let captures = [];
+let dataOpen = false;
 
 // ═══════════════════════════════════════════════════════════════════════
 //  HEAT FIELD — reserved for trained / validated position output.
@@ -773,6 +851,7 @@ document.getElementById("recBtn").onclick = async () => {
   const rec = state?.recording;
   if (rec?.state === "recording") {
     await fetch("/api/recording/stop", { method: "POST" });
+    refreshCaptures();
     return;
   }
   const label = recLabelEl.value;
@@ -789,6 +868,114 @@ document.getElementById("recBtn").onclick = async () => {
 };
 
 // ═══ sidebar cards ═══════════════════════════════════════════════════════
+// training data panel
+const dataPanel = document.getElementById("dataPanel");
+const captureList = document.getElementById("captureList");
+const captureSummary = document.getElementById("captureSummary");
+const trainBtn = document.getElementById("trainBtn");
+const trainLog = document.getElementById("trainLog");
+
+function setDataOpen(open) {
+  dataOpen = open;
+  dataPanel.classList.toggle("open", open);
+  document.getElementById("dataBtn").classList.toggle("active", open);
+  if (open) refreshCaptures();
+}
+document.getElementById("dataBtn").onclick = () => setDataOpen(!dataOpen);
+document.getElementById("dataCloseBtn").onclick = () => setDataOpen(false);
+document.getElementById("dataRefreshBtn").onclick = () => refreshCaptures();
+
+function fmtBytes(n) {
+  if (!Number.isFinite(n)) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function htmlEscape(s) {
+  return String(s ?? "").replace(/[&<>"']/g, ch => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[ch]);
+}
+
+async function refreshCaptures() {
+  try {
+    const doc = await (await fetch("/api/captures")).json();
+    captures = doc.captures || [];
+    renderDataPanel();
+  } catch (err) {
+    captureList.innerHTML = `<div class="card caltext">cannot load captures: ${htmlEscape(err.message || err)}</div>`;
+  }
+}
+
+function renderDataPanel() {
+  const usable = captures.filter(c => c.usable_for_training);
+  captureSummary.querySelector("span:last-child").textContent =
+    `${usable.length}/${captures.length} usable`;
+  trainBtn.disabled = state?.training?.state === "running" || usable.length === 0;
+  if (!captures.length) {
+    captureList.innerHTML = `<div class="card caltext">No captures. Record empty and anchor sessions first.</div>`;
+  } else {
+    captureList.innerHTML = captures.map(c => {
+      const started = c.started ? new Date(c.started * 1000).toLocaleString() : "unknown time";
+      const anchor = c.anchor ? ` anchor ${Number(c.anchor.x).toFixed(2)}, ${Number(c.anchor.y).toFixed(2)} m` : "";
+      const skip = c.usable_for_training ? "" : `<div class="captureSkip">${htmlEscape(c.skip_reason || "not usable")}</div>`;
+      return `<div class="captureRow ${c.usable_for_training ? "" : "bad"}">
+        <div>
+          <div class="captureTitle">${htmlEscape(c.name)}</div>
+          <div class="captureMeta">${htmlEscape(c.label)} - ${c.frames} frames - ${fmtBytes(c.bytes)} - ${started}${anchor}</div>
+          ${skip}
+        </div>
+        <button class="danger" data-delete="${htmlEscape(c.name)}">Delete</button>
+      </div>`;
+    }).join("");
+  }
+  renderTrainingStatus();
+}
+
+captureList.onclick = async ev => {
+  const btn = ev.target.closest("[data-delete]");
+  if (!btn) return;
+  const name = btn.dataset.delete;
+  if (!confirm(`Delete capture ${name}?`)) return;
+  const res = await fetch(`/api/captures/${encodeURIComponent(name)}`, { method: "DELETE" });
+  if (!res.ok) {
+    alert(await res.text());
+    return;
+  }
+  await refreshCaptures();
+};
+
+trainBtn.onclick = async () => {
+  if (!confirm("Train from current usable captures? The server will refuse the model unless it beats baselines.")) return;
+  const res = await fetch("/api/train", { method: "POST" });
+  if (!res.ok) {
+    alert(await res.text());
+    return;
+  }
+  const doc = await res.json();
+  state = state || {};
+  state.training = doc;
+  renderTrainingStatus();
+};
+
+function renderTrainingStatus() {
+  const t = state?.training || {};
+  const badge = document.getElementById("trainBadge");
+  const txt = document.getElementById("trainTxt");
+  badge.className = "badge train";
+  if (t.state === "running") txt.textContent = "TRAINING";
+  else if (t.state === "succeeded") { badge.classList.add("ok"); txt.textContent = "TRAIN OK"; }
+  else if (t.state === "failed") { badge.classList.add("fail"); txt.textContent = "TRAIN FAIL"; }
+  else txt.textContent = "TRAIN IDLE";
+  if (trainLog) {
+    trainLog.textContent = t.output ? t.output : "No training run yet.";
+    if (dataOpen) trainLog.scrollTop = trainLog.scrollHeight;
+  }
+  if (trainBtn) trainBtn.disabled = t.state === "running" ||
+    !captures.some(c => c.usable_for_training);
+}
+
 const cards = document.getElementById("cards");
 function renderCards() {
   if (!state) return;
@@ -883,6 +1070,7 @@ function renderHeader() {
     recBtn.textContent = "Record";
     recLabel.disabled = false;
   }
+  renderTrainingStatus();
 }
 
 // ═══ live frame terminal ═════════════════════════════════════════════════
@@ -940,13 +1128,14 @@ function connect() {
       history.set(n.id, buf);
     }
     renderHeader(); renderCards(); renderTerminal();
+    if (dataOpen) renderDataPanel();
     if (nodePick.style.display !== "none") refreshNodePick();
   };
   ws.onclose = () => { state = null; renderHeader(); setTimeout(connect, 1500); };
 }
 
 loadRoom().then(() => {
-  fieldInit(); resize(); updateAnchorUi(); connect(); requestAnimationFrame(loop);
+  fieldInit(); resize(); updateAnchorUi(); refreshCaptures(); connect(); requestAnimationFrame(loop);
 });
 </script>
 </body>

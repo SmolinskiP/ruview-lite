@@ -6,3 +6,4 @@ __pycache__/
 data/captures/
 state/
 .claude-flow/
+eim_config.toml

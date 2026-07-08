@@ -37,17 +37,169 @@ from model import beats_baselines, load_checkpoint, predict_window  # noqa: E402
 from pipeline import Pipeline  # noqa: E402
 from replay import replay_forever  # noqa: E402
 from windows import (MIN_FRAMES, WIN_S, Window, build_node_image,  # noqa: E402
-                     build_node_scalars, geometry_hash)
+                     build_node_scalars, EMPTY_LABELS, geometry_hash,
+                     PRESENCE_LABELS)
 
 ROOT = Path(__file__).resolve().parents[1]
 UI_DIR = ROOT / "ui"
 STATE_DIR = ROOT / "state"
 CAPTURE_DIR = ROOT / "data" / "captures"
 MODEL_PATH = STATE_DIR / "position-net.pt"
+TRAIN_SCRIPT = ROOT / "analysis" / "04_train_net.py"
 TICK_HZ = 5.0
 
 DEFAULT_ROOM = {"width_m": 7.0, "height_m": 2.0, "walls": [],
                 "ap": None, "nodes": []}
+TRAINABLE_LABELS = EMPTY_LABELS | PRESENCE_LABELS
+
+
+def _capture_start_doc(path: Path) -> dict:
+    with Path(path).open("r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            doc = json.loads(line)
+            return doc if isinstance(doc, dict) else {}
+    return {}
+
+
+def _capture_frame_count(path: Path) -> int:
+    frames = 0
+    with Path(path).open("r", encoding="utf-8") as f:
+        for line in f:
+            if '"type": "raw_csi"' in line or '"type":"raw_csi"' in line:
+                frames += 1
+    return frames
+
+
+def capture_manifest(capture_dir: Path, current_room: dict | None) -> list[dict]:
+    """Return local capture files with enough provenance for the training UI."""
+    capture_dir = Path(capture_dir)
+    current_geo = geometry_hash(current_room) if current_room else None
+    rows = []
+    for path in sorted(capture_dir.glob("*.jsonl"),
+                       key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            first = _capture_start_doc(path)
+            stat = path.stat()
+        except Exception as exc:
+            rows.append({"name": path.name, "path": str(path), "label": "unknown",
+                         "frames": 0, "bytes": 0, "started": None,
+                         "usable_for_training": False,
+                         "skip_reason": f"cannot read capture: {exc}"})
+            continue
+        label = str(first.get("label") or "").strip().lower()
+        old_geo = first.get("geometry_hash")
+        if old_geo is None and isinstance(first.get("room"), dict):
+            old_geo = geometry_hash(first["room"])
+        skip = None
+        if label not in TRAINABLE_LABELS:
+            skip = f"untrainable label {label!r}"
+        elif current_geo and old_geo and old_geo != current_geo:
+            skip = "geometry mismatch; re-record under the current map"
+        elif label == "anchor":
+            anchor = first.get("anchor")
+            if not (isinstance(anchor, dict) and "x" in anchor and "y" in anchor):
+                skip = "anchor capture has no map coordinate"
+        rows.append({
+            "name": path.name,
+            "path": str(path),
+            "session_id": first.get("session_id"),
+            "label": label or "unknown",
+            "note": first.get("note") or "",
+            "anchor": first.get("anchor"),
+            "geometry_hash": old_geo,
+            "current_geometry_hash": current_geo,
+            "baseline_hash": first.get("baseline_hash"),
+            "started": first.get("timestamp"),
+            "mtime": stat.st_mtime,
+            "bytes": stat.st_size,
+            "frames": _capture_frame_count(path),
+            "usable_for_training": skip is None,
+            "skip_reason": skip,
+        })
+    return rows
+
+
+def delete_capture_file(capture_dir: Path, name: str,
+                        active_path: Path | None = None) -> dict:
+    """Delete one capture by basename; never follows user-supplied paths."""
+    if not name or Path(name).name != name or not name.endswith(".jsonl"):
+        raise ValueError("invalid capture name")
+    target = (Path(capture_dir) / name).resolve()
+    root = Path(capture_dir).resolve()
+    if root not in target.parents:
+        raise ValueError("capture path escapes capture directory")
+    if active_path is not None and target == Path(active_path).resolve():
+        raise ValueError("cannot delete the active recording")
+    if not target.exists():
+        raise FileNotFoundError(name)
+    target.unlink()
+    return {"deleted": name}
+
+
+class TrainingJob:
+    """One background training process at a time."""
+
+    def __init__(self, root: Path = ROOT, python: str = sys.executable,
+                 script: Path = TRAIN_SCRIPT, model_out: Path = MODEL_PATH,
+                 extra_args: list[str] | None = None):
+        self.root = Path(root)
+        self.python = str(python)
+        self.script = Path(script)
+        self.model_out = Path(model_out)
+        self.extra_args = list(extra_args or [])
+        self.process = None
+        self.started: float | None = None
+        self.ended: float | None = None
+        self.returncode: int | None = None
+        self.output = ""
+        self.captures: list[str] = []
+
+    def status(self) -> dict:
+        if self.process is not None and self.returncode is None:
+            state = "running"
+        elif self.returncode == 0:
+            state = "succeeded"
+        elif self.returncode is None:
+            state = "idle"
+        else:
+            state = "failed"
+        return {
+            "state": state,
+            "started": self.started,
+            "ended": self.ended,
+            "returncode": self.returncode,
+            "captures": self.captures,
+            "model_out": str(self.model_out),
+            "output": self.output[-12000:],
+        }
+
+    async def start(self, captures: list[Path]) -> dict:
+        if self.process is not None and self.returncode is None:
+            raise ValueError("training already running")
+        if not captures:
+            raise ValueError("no captures found")
+        self.started = time.time()
+        self.ended = None
+        self.returncode = None
+        self.output = ""
+        self.captures = [str(Path(p)) for p in captures]
+        cmd = [self.python, str(self.script), *self.captures,
+               "--model-out", str(self.model_out), *self.extra_args]
+        self.process = await asyncio.create_subprocess_exec(
+            *cmd, cwd=str(self.root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT)
+        asyncio.create_task(self._watch())
+        return self.status()
+
+    async def _watch(self) -> None:
+        assert self.process is not None
+        out, _ = await self.process.communicate()
+        self.returncode = self.process.returncode
+        self.ended = time.time()
+        self.output = out.decode("utf-8", errors="replace") if out else ""
 
 
 class FrameMonitor:
@@ -258,6 +410,8 @@ class NeuralPositionRunner:
         now = time.monotonic()
         per_node: dict[int, tuple] = {}
         for (node, n_sc), st in pipeline.streams.items():
+            if n_sc < 64:  # windows.N_SC — LLTF section is the model input
+                continue
             items = st.window_items(now, WIN_S)
             if len(items) < MIN_FRAMES:
                 continue
@@ -359,6 +513,7 @@ async def make_app(pipeline: Pipeline, recorder: CaptureRecorder,
     app["recorder"] = recorder
     app["monitor"] = monitor
     app["position_model"] = position_model
+    app["training_job"] = TrainingJob()
     app["ws_clients"] = set()
     room_path = STATE_DIR / "room.json"
 
@@ -381,6 +536,11 @@ async def make_app(pipeline: Pipeline, recorder: CaptureRecorder,
         if room_path.exists():
             return web.json_response(json.loads(room_path.read_text()))
         return web.json_response(DEFAULT_ROOM)
+
+    def current_room() -> dict:
+        if room_path.exists():
+            return json.loads(room_path.read_text())
+        return DEFAULT_ROOM
 
     async def put_room(req):
         doc = await json_body(req)
@@ -411,6 +571,35 @@ async def make_app(pipeline: Pipeline, recorder: CaptureRecorder,
 
     async def get_frames(_req):
         return web.json_response(monitor.snapshot())
+
+    async def get_captures(_req):
+        return web.json_response({"captures": capture_manifest(CAPTURE_DIR, current_room())})
+
+    async def delete_capture(req):
+        active = None
+        if recorder.session is not None:
+            active = recorder.session.get("path")
+        try:
+            return web.json_response(
+                delete_capture_file(CAPTURE_DIR, req.match_info["name"], active))
+        except FileNotFoundError:
+            raise web.HTTPNotFound(text="capture not found")
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+
+    async def get_train(_req):
+        return web.json_response(app["training_job"].status())
+
+    async def post_train(_req):
+        rows = capture_manifest(CAPTURE_DIR, current_room())
+        captures = [CAPTURE_DIR / r["name"] for r in rows if r["usable_for_training"]]
+        if not captures:
+            raise web.HTTPBadRequest(text="no usable captures to train")
+        try:
+            status = await app["training_job"].start(captures)
+        except ValueError as exc:
+            raise web.HTTPConflict(text=str(exc))
+        return web.json_response(status)
 
     async def post_recording_start(req):
         body = await json_body(req)
@@ -443,6 +632,10 @@ async def make_app(pipeline: Pipeline, recorder: CaptureRecorder,
     app.router.add_post("/api/calibrate", post_calibrate)
     app.router.add_get("/api/recording", get_recording)
     app.router.add_get("/api/frames", get_frames)
+    app.router.add_get("/api/captures", get_captures)
+    app.router.add_delete("/api/captures/{name}", delete_capture)
+    app.router.add_get("/api/train", get_train)
+    app.router.add_post("/api/train", post_train)
     app.router.add_post("/api/recording/start", post_recording_start)
     app.router.add_post("/api/recording/stop", post_recording_stop)
     app.router.add_get("/ws", ws_handler)
@@ -472,6 +665,7 @@ def snapshot_doc(app: web.Application) -> dict:
     position_model: NeuralPositionRunner = app["position_model"]
     doc = pipeline.snapshot()
     doc["recording"] = recorder.status()
+    doc["training"] = app["training_job"].status()
     doc["frame_monitor"] = monitor.snapshot()
     room_p = STATE_DIR / "room.json"
     room = json.loads(room_p.read_text()) if room_p.exists() else None

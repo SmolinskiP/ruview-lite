@@ -535,3 +535,114 @@ time** — full LOSO eval and a 5-member ensemble. Per-node shared CNN encoder
 heads. Geometry hash versioning invalidates captures when node/AP markers
 move. README rule 3 becomes code: the server refuses any checkpoint (kNN
 included) whose stored eval does not beat majority/centroid/kNN baselines.
+
+---
+
+## 2026-07-08 (Windows, night) — neural position model implemented; rule 3 gate proven live
+
+Implemented the full spec (`docs/superpowers/specs/2026-07-08-csi-position-
+model-design.md`) on branch `csi-position-model`, 13 plan tasks, all tests
+green (`tests/test_windows.py`, `test_model.py`, `test_train_net.py`,
+`test_recorder.py`, `test_position_runner.py`, `test_pipeline_rssi.py`, plus
+the pre-existing suites):
+
+- `src/windows.py` — shared window builder (4 s, 64×64 time×subcarrier,
+  amp + baseline-z channels) used by BOTH training and live serving (no
+  train/serve skew); trainable-label policy (`debug` excluded), geometry
+  hash (0.1 m rounding), baseline loading.
+- `src/model.py` — CsiNet (shared per-node CNN encoder + node-id embedding +
+  attention pooling + presence/position heads with log-σ), masked multi-task
+  loss, CSI augmentations (node dropout etc.), 5-member ensemble training,
+  checkpoint I/O, embedding OOD detector, `beats_baselines()` gate.
+- `analysis/04_train_net.py` — experiment 04: full LOSO vs majority/centroid/
+  kNN, report stored inside the checkpoint; `ruview-lite.sh train` now runs it.
+- `src/server.py` — `NeuralPositionRunner` replaces the ungated kNN serving;
+  refuses checkpoints that fail the gate or whose geometry hash mismatches
+  the current room; captures now record geometry+baseline hashes; PUT
+  /api/room reports how many sessions a geometry change invalidates (UI warns).
+- Fixes from review: per-frame RSSI in the live pipeline (train/serve skew),
+  v2 magic docstring.
+
+### Experiment 04 first run — on the OLD (pre-move) captures: gate held
+
+Protocol: LOSO by session; 51 windows from 4 sessions (1× empty, 3× anchor;
+debug excluded automatically); presence = all windows, position = anchor
+windows; 5-member ensembles per fold.
+Result: presence net 100% = majority 100% (each fold trivially separable —
+no information in the comparison); position net median 9.26 m vs centroid
+4.35 m vs kNN 3.36 m — the net, never having seen the held-out anchor's
+location, extrapolates badly with only 2 training anchors per fold.
+**`beats_baselines: false` → the server refused to serve the checkpoint.**
+This is the failure mode the gate exists for, observed working end-to-end.
+
+Patryk then declared the old captures stale (pre-move conditions) — deleted
+`data/captures/*` and both old model artifacts. Baseline.json kept for now
+but **recalibrate before the next recording session**. Next: record a fresh
+labeled dataset at the new location (15–25 anchors, ≥3 empty, walking).
+
+---
+
+## 2026-07-08 — mobile training-data UI and stale dataset cleanup
+
+Patryk asked to make the web UI more mobile-friendly, remove obsolete local
+training data, and add GUI controls for deleting captures and retraining.
+
+Changed:
+- Added server-side capture management:
+  - `GET /api/captures` returns a provenance-aware manifest with label, frame
+    count, geometry compatibility, anchor coordinate status, and trainability.
+  - `DELETE /api/captures/{name}` deletes only a basename under
+    `data/captures/` and refuses path traversal or the active recording.
+  - `GET /api/train` / `POST /api/train` expose a single background training
+    job that runs the existing `analysis/04_train_net.py` path. The model
+    serving gate is unchanged: checkpoints still must beat dumb baselines on
+    held-out sessions before the server will use them.
+- Added a `Data` panel to `ui/index.html` with capture listing, per-capture
+  delete buttons, a train button, training status badge, and trainer log.
+- Added responsive CSS for phone-sized screens: the map/cards/terminal stack
+  vertically, the header scrolls internally instead of forcing page overflow,
+  and the training-data panel becomes a bottom sheet.
+- Deleted obsolete local training artifacts:
+  - 5 files from `data/captures/*.jsonl`
+  - `state/fingerprint-model.json`
+  - `state/position-net.pt`
+  Kept `state/room.json` and `state/baseline.json`.
+
+Verification:
+- `.venv/Scripts/python.exe tests/test_data_management.py`
+- `.venv/Scripts/python.exe tests/test_position_runner.py`
+- `.venv/Scripts/python.exe tests/test_train_net.py`
+- `.venv/Scripts/python.exe -m py_compile src/server.py analysis/04_train_net.py tests/test_data_management.py`
+- full test sweep: every `tests/test_*.py` passed.
+- `node` syntax check for the embedded `ui/index.html` script passed.
+- Browser check on `http://127.0.0.1:8099/`:
+  - desktop: no page-level horizontal overflow, `Data` panel opens, empty
+    dataset shows `0/0 usable`, train button disabled.
+  - mobile viewport 390x844: layout switches to column, no page-level
+    horizontal overflow, `Data` panel opens as a bottom sheet.
+
+Open questions / notes:
+- UDP port `5005` was already owned by another Windows process during
+  verification, so the local check used UDP `5015` while serving HTTP on
+  `127.0.0.1:8099`. Do not assume ESP traffic was connected during this UI
+  verification.
+
+---
+
+## 2026-07-08 — live bring-up at the new location: 34 Hz, mixed CSI buffer widths
+
+After re-provisioning, node 1 streams to the Windows host at **34 Hz**
+(RSSI −45…−64, src 192.168.0.128) — versus the bursty <3 Hz at the old
+location. Patryk's "the environment was terrible" diagnosis confirmed; no
+traffic generator needed so far.
+
+The live stream interleaves 64-, 190- and 192-entry CSI frames (ESP-IDF
+buffer sections, as experiment 02 predicted). Fixed the model input path:
+`windows.build_node_image` now slices the **LLTF section [0:64]** from any
+wider buffer (the earlier pair-averaging assumption was wrong — 128/192 are
+appended sections, not HT40 bins); frames narrower than 64 are rejected and
+sub-64-SC streams are skipped in window building. Full test sweep green.
+
+Reminder before recording the first dataset here: **recalibrate the
+empty-room baseline** (the kept baseline.json is from the old setup) and
+place/verify all three nodes.
