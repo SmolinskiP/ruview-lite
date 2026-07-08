@@ -39,7 +39,61 @@ def test_forward_shapes():
     assert b2["mask"].sum() == 1
 
 
+from model import XyNorm, augment_batch, loss_fn, train_ensemble  # noqa: E402
+
+
+def test_loss_masking():
+    pres = torch.tensor([[2.0, -2.0], [-2.0, 2.0]])
+    pos = torch.tensor([[0.5, 0.5, 0.0], [0.2, 0.2, 0.0]])
+    y = torch.tensor([0, 1])
+    xy = torch.tensor([[float("nan"), float("nan")], [0.2, 0.2]])
+    m = torch.tensor([False, True])
+    l_all = loss_fn(pres, pos, y, xy, m)
+    assert torch.isfinite(l_all), "NaN xy on masked rows must not poison the loss"
+    l_nopos = loss_fn(pres, pos, y, xy, torch.tensor([False, False]))
+    assert torch.isfinite(l_nopos) and l_nopos <= l_all + 1e-6
+
+
+def test_xynorm_roundtrip():
+    norm = XyNorm.fit([(0.0, 0.0), (7.0, 2.0)], room={"ap": {"x": 3.0, "y": 1.0},
+                                                      "nodes": []})
+    a = norm.to_norm((3.5, 1.0))
+    back = norm.to_m(a)
+    assert abs(back[0] - 3.5) < 1e-6 and abs(back[1] - 1.0) < 1e-6
+    norm2 = XyNorm.from_dict(norm.to_dict())
+    assert norm2.to_dict() == norm.to_dict()
+
+
+def test_augment_never_drops_last_node():
+    node_index = {1: 0}
+    b = collate([_win("s", 1, None, [1], seed=5)], node_index)
+    torch.manual_seed(0)
+    for _ in range(20):
+        bt = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in b.items()}
+        out = augment_batch(bt, p_node_drop=0.99)
+        assert out["mask"].any(), "augmentation must never mask out every node"
+
+
+def test_train_ensemble_smoke():
+    torch.manual_seed(0)
+    wins = ([_win(f"e{i}", 0, None, [1, 2], seed=i) for i in range(8)] +
+            [_win(f"a{i}", 1, (2.0, 1.0), [1, 2], seed=100 + i) for i in range(8)])
+    xy_norm = XyNorm.fit([(2.0, 1.0)], room={"ap": {"x": 0, "y": 0}, "nodes": []})
+    members = train_ensemble(wins, node_ids=[1, 2], xy_norm=xy_norm,
+                             n_members=2, epochs=3, batch_size=4, quiet=True)
+    assert len(members) == 2
+    assert all(isinstance(m, CsiNet) for m in members)
+
+
 if __name__ == "__main__":
     torch.manual_seed(0)
     test_forward_shapes()
     print("test_forward_shapes: OK")
+    test_loss_masking()
+    print("test_loss_masking: OK")
+    test_xynorm_roundtrip()
+    print("test_xynorm_roundtrip: OK")
+    test_augment_never_drops_last_node()
+    print("test_augment_never_drops_last_node: OK")
+    test_train_ensemble_smoke()
+    print("test_train_ensemble_smoke: OK")

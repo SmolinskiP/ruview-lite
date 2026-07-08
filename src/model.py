@@ -85,3 +85,144 @@ def collate(batch: list[Window], node_index: dict[int, int]) -> dict:
             xy_mask[i] = True
     return {"images": images, "scalars": scalars, "node_idx": node_idx,
             "mask": mask, "presence": presence, "xy": xy, "xy_mask": xy_mask}
+
+
+class XyNorm:
+    """Isotropic map coords <-> normalized model space. One scale for both
+    axes so the predicted sigma converts to meters by a single multiply."""
+
+    def __init__(self, x0: float, y0: float, scale: float):
+        self.x0, self.y0, self.scale = float(x0), float(y0), float(scale)
+
+    @classmethod
+    def fit(cls, points: list, room: dict) -> "XyNorm":
+        pts = [(float(x), float(y)) for (x, y) in points]
+        ap = room.get("ap")
+        if isinstance(ap, dict) and "x" in ap:
+            pts.append((float(ap["x"]), float(ap["y"])))
+        for n in room.get("nodes", []) or []:
+            if isinstance(n, dict) and "x" in n and not n.get("planned"):
+                pts.append((float(n["x"]), float(n["y"])))
+        if not pts:
+            return cls(0.0, 0.0, 1.0)
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        scale = max(max(xs) - min(xs), max(ys) - min(ys), 1.0)
+        return cls(min(xs), min(ys), scale)
+
+    def to_norm(self, xy):  # meters -> [0..~1]
+        return ((xy[0] - self.x0) / self.scale, (xy[1] - self.y0) / self.scale)
+
+    def to_m(self, xy_n):
+        return (xy_n[0] * self.scale + self.x0, xy_n[1] * self.scale + self.y0)
+
+    def sigma_to_m(self, log_sigma: float) -> float:
+        return float(np.exp(log_sigma) * self.scale)
+
+    def to_dict(self) -> dict:
+        return {"x0": self.x0, "y0": self.y0, "scale": self.scale}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "XyNorm":
+        return cls(d["x0"], d["y0"], d["scale"])
+
+
+def loss_fn(pres_logits, pos_out, presence, xy_norm_t, xy_mask):
+    """Cross-entropy on presence + Gaussian NLL on (x, y, log sigma), the
+    position term masked to rows that actually carry an anchor label."""
+    loss = F.cross_entropy(pres_logits, presence)
+    if xy_mask.any():
+        mu = pos_out[xy_mask, :2]
+        log_s = pos_out[xy_mask, 2].clamp(-4.0, 3.0)
+        d2 = ((mu - xy_norm_t[xy_mask]) ** 2).sum(-1)
+        loss = loss + (d2 / (2 * torch.exp(2 * log_s)) + 2 * log_s).mean()
+    return loss
+
+
+def augment_batch(batch: dict, p_node_drop=0.15, sc_drop=0.10, amp_jitter=0.10,
+                  noise=0.02, generator=None) -> dict:
+    """Training-time augmentation (in place). Never drops a window's last node."""
+    g = generator
+    images, mask = batch["images"], batch["mask"]
+    b, n = mask.shape
+    drop = (torch.rand(b, n, generator=g) < p_node_drop) & mask
+    keep_count = (mask & ~drop).sum(-1)
+    drop[keep_count == 0] = False  # never drop the last node
+    batch["mask"] = mask & ~drop
+    sc_mask = (torch.rand(b, n, 1, 1, images.shape[-1], generator=g) < sc_drop)
+    images = images.masked_fill(sc_mask, 0.0)
+    jit = 1.0 + (torch.rand(b, n, 1, 1, generator=g) * 2 - 1) * amp_jitter
+    images[:, :, 0] = images[:, :, 0] * jit + torch.randn(
+        images[:, :, 0].shape, generator=g) * noise
+    batch["images"] = images
+    return batch
+
+
+def _epoch(net, opt, batches, xy_norm, train: bool, augment: bool, g=None):
+    net.train(train)
+    total, count = 0.0, 0
+    for batch in batches:
+        bt = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in batch.items()}
+        if augment:
+            bt = augment_batch(bt, generator=g)
+        rows = bt["mask"].any(-1)
+        if not rows.any():
+            continue
+        xy_n = bt["xy"].clone()
+        ok = bt["xy_mask"]
+        if ok.any():
+            pts = torch.stack([torch.tensor(xy_norm.to_norm((float(x), float(y))))
+                               for x, y in bt["xy"][ok].tolist()])
+            xy_n[ok] = pts.float()
+        pres, pos, _ = net(bt["images"][rows], bt["scalars"][rows],
+                           bt["node_idx"][rows], bt["mask"][rows])
+        loss = loss_fn(pres, pos, bt["presence"][rows], xy_n[rows], ok[rows])
+        if train:
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        total += float(loss) * int(rows.sum())
+        count += int(rows.sum())
+    return total / max(count, 1)
+
+
+def train_ensemble(windows: list[Window], node_ids: list[int], xy_norm: XyNorm,
+                   n_members=5, epochs=200, batch_size=64, lr=1e-3,
+                   val_frac=0.15, patience=20, seed0=0, quiet=False) -> list[CsiNet]:
+    node_index = {n: i for i, n in enumerate(sorted(node_ids))}
+    members = []
+    for m in range(n_members):
+        seed = seed0 + m
+        torch.manual_seed(seed)
+        rng = np.random.default_rng(seed)
+        order = rng.permutation(len(windows))
+        n_val = max(1, int(len(windows) * val_frac))
+        val_ids = set(order[:n_val].tolist())
+        train_w = [w for i, w in enumerate(windows) if i not in val_ids]
+        val_w = [w for i, w in enumerate(windows) if i in val_ids]
+        tb = [collate(train_w[i:i + batch_size], node_index)
+              for i in range(0, len(train_w), batch_size)]
+        vb = [collate(val_w[i:i + batch_size], node_index)
+              for i in range(0, len(val_w), batch_size)]
+        net = CsiNet(sorted(node_ids))
+        opt = torch.optim.AdamW(net.parameters(), lr=lr)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+        best, best_state, bad = float("inf"), None, 0
+        for ep in range(epochs):
+            _epoch(net, opt, tb, xy_norm, train=True, augment=True)
+            with torch.no_grad():
+                vl = _epoch(net, None, vb, xy_norm, train=False, augment=False)
+            sched.step()
+            if vl < best - 1e-5:
+                best, bad = vl, 0
+                best_state = {k: v.clone() for k, v in net.state_dict().items()}
+            else:
+                bad += 1
+                if bad >= patience:
+                    break
+            if not quiet and ep % 10 == 0:
+                print(f"  member {m} epoch {ep}: val_loss={vl:.4f}")
+        if best_state is not None:
+            net.load_state_dict(best_state)
+        net.eval()
+        members.append(net)
+    return members
